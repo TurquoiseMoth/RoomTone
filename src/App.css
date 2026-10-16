@@ -1,0 +1,57 @@
+.app {
+  position: fixed;
+  inset: 0;
+}
+
+.viz-box {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 55vw;
+  height: 58vh;
+  border: 1px solid #D4AF37;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.meter-box {
+  position: absolute;
+  right: 6vw;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 60px;
+  height: 50vh;
+  border: 1px solid #D4AF37;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.start-btn {
+  position: absolute;
+  bottom: 5vh;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 14px 48px;
+  font-size: 20px;
+  letter-spacing: 4px;
+  background: transparent;
+  color: #D4AF37;
+  border: 1px solid #D4AF37;
+  cursor: pointer;
+}
+
+.messages-box {
+  position: absolute;
+  bottom: 5vh;
+  right: 6vw;
+  width: 320px;
+  height: 180px;
+  border: 1px solid #D4AF37;
+  padding: 10px;
+  font-family: "Consolas", monospace;
+  font-size: 13px;
+  overflow-y: auto;
+}
