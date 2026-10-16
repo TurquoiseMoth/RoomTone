@@ -1,0 +1,24 @@
+*{
+  font-family: "Bahnschrift", system-ui, sans-serif;
+  padding: 0;
+  margin: 0;
+  box-sizing: border-box;
+  -webkit-user-select: none;
+  -ms-user-select: none;
+  user-select: none;
+  user-drag: none;
+}
+
+html,body{
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  cursor: none;
+  background-color: #070709;
+  color: #D4AF37;
+}
+
+.audio-readout {
+  font-family: "Consolas", monospace;
+  font-variant-numeric: tabular-nums;
+}
