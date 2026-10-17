@@ -4,7 +4,7 @@ Copy everything below this line into a fresh AI session to continue exactly wher
 
 ---
 
-I'm building **RoomTone**, a room-ambient-sound monitor app in `C:\Users\Adin\Desktop\RoomTone` (Vite + React 19 + TypeScript).
+I'm building **RoomTone**, a room-ambient-sound monitor app in `C:\Users\Adin\Desktop\RoomTone` (Vite + React 19 + TypeScript). It will analyse the environment and recreate a 3d sound visualization as the final and best version.
 
 ## Project style
 - Black background `#070709`, gold accent `#D4AF37`, Bahnschrift font (set in `src/index.css`)

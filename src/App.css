@@ -1,8 +1,101 @@
 .app {
   position: fixed;
   inset: 0;
+  background-color: #070709;
+  color: #D4AF37;
+  overflow: hidden;
+  user-select: none;
 }
 
+/* Header & Device Selector */
+.device-selector-container {
+  position: absolute;
+  top: 4vh;
+  left: 6vw;
+  z-index: 10;
+}
+
+.device-selector-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  letter-spacing: 2px;
+  font-weight: 600;
+  margin-bottom: 6px;
+  color: #D4AF37;
+}
+
+.device-icon {
+  font-size: 14px;
+}
+
+.device-select-wrapper {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.device-select {
+  background: rgba(7, 7, 9, 0.9);
+  color: #D4AF37;
+  border: 1px solid #D4AF37;
+  padding: 8px 12px;
+  font-family: inherit;
+  font-size: 13px;
+  width: 260px;
+  max-width: 35vw;
+  outline: none;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  box-shadow: 0 0 10px rgba(212, 175, 55, 0.05);
+}
+
+.device-select:hover,
+.device-select:focus {
+  background: rgba(212, 175, 55, 0.08);
+  box-shadow: 0 0 15px rgba(212, 175, 55, 0.2);
+}
+
+.device-select option {
+  background: #0d0d12;
+  color: #E2CA76;
+  padding: 6px;
+}
+
+.device-refresh-btn {
+  background: rgba(7, 7, 9, 0.9);
+  color: #D4AF37;
+  border: 1px solid #D4AF37;
+  padding: 7px 12px;
+  font-size: 14px;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.device-refresh-btn:hover {
+  background: rgba(212, 175, 55, 0.2);
+  transform: rotate(45deg);
+}
+
+/* App Title / Header Center */
+.app-title-header {
+  position: absolute;
+  top: 4.5vh;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 16px;
+  letter-spacing: 8px;
+  font-weight: 600;
+  color: #D4AF37;
+  text-shadow: 0 0 12px rgba(212, 175, 55, 0.3);
+  pointer-events: none;
+}
+
+/* 1. Visualizer Center Box */
 .viz-box {
   position: absolute;
   top: 50%;
@@ -14,8 +107,12 @@
   display: flex;
   align-items: center;
   justify-content: center;
+  background: rgba(7, 7, 9, 0.7);
+  box-shadow: 0 0 25px rgba(212, 175, 55, 0.05);
+  overflow: hidden;
 }
 
+/* 2. Sound Meter Vertical Box */
 .meter-box {
   position: absolute;
   right: 6vw;
@@ -27,8 +124,77 @@
   display: flex;
   align-items: center;
   justify-content: center;
+  background: rgba(7, 7, 9, 0.7);
+  box-shadow: 0 0 20px rgba(212, 175, 55, 0.05);
 }
 
+.meter-container {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 8px 4px;
+  box-sizing: border-box;
+}
+
+.meter-header {
+  font-size: 11px;
+  letter-spacing: 2px;
+  font-weight: 600;
+  margin-bottom: 6px;
+  color: #D4AF37;
+}
+
+.meter-track {
+  position: relative;
+  flex: 1;
+  width: 22px;
+  background: rgba(212, 175, 55, 0.08);
+  border: 1px solid rgba(212, 175, 55, 0.3);
+  overflow: hidden;
+}
+
+.meter-fill {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  background: linear-gradient(to top, #594411 0%, #D4AF37 70%, #FFF2B2 100%);
+  transition: height 0.05s ease-out;
+}
+
+.meter-peak-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: #FFFFFF;
+  box-shadow: 0 0 6px #FFF2B2;
+}
+
+.meter-ticks {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  pointer-events: none;
+  font-size: 8px;
+  color: rgba(212, 175, 55, 0.4);
+  padding: 2px;
+  font-family: monospace;
+}
+
+.meter-footer {
+  font-size: 10px;
+  margin-top: 6px;
+  font-family: "Consolas", monospace;
+  color: #D4AF37;
+  text-align: center;
+}
+
+/* 3. Center Bottom Action Button */
 .start-btn {
   position: absolute;
   bottom: 5vh;
@@ -41,8 +207,23 @@
   color: #D4AF37;
   border: 1px solid #D4AF37;
   cursor: pointer;
+  transition: all 0.2s ease;
+  font-family: inherit;
 }
 
+.start-btn:hover {
+  background: rgba(212, 175, 55, 0.15);
+  box-shadow: 0 0 15px rgba(212, 175, 55, 0.3);
+}
+
+.start-btn.active {
+  background: #D4AF37;
+  color: #070709;
+  box-shadow: 0 0 25px rgba(212, 175, 55, 0.5);
+  font-weight: 700;
+}
+
+/* 4. Messages Console Box */
 .messages-box {
   position: absolute;
   bottom: 5vh;
@@ -52,6 +233,50 @@
   border: 1px solid #D4AF37;
   padding: 10px;
   font-family: "Consolas", monospace;
-  font-size: 13px;
+  font-size: 12px;
+  line-height: 1.4;
   overflow-y: auto;
+  background: rgba(7, 7, 9, 0.85);
+  box-shadow: 0 0 20px rgba(212, 175, 55, 0.05);
+  display: flex;
+  flex-direction: column;
+}
+
+.messages-header {
+  font-size: 10px;
+  letter-spacing: 2px;
+  font-weight: 600;
+  color: #D4AF37;
+  margin-bottom: 8px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(212, 175, 55, 0.2);
+}
+
+.messages-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.message {
+  margin-bottom: 4px;
+  color: #E2CA76;
+  word-break: break-word;
+}
+
+.message-error {
+  color: #FF7B72 !important;
+}
+
+.message-highlight {
+  color: #FFF2B2 !important;
+  font-weight: 600;
+}
+
+/* Monospace scrollbar for the messages log */
+.messages-box::-webkit-scrollbar {
+  width: 4px;
+}
+
+.messages-box::-webkit-scrollbar-thumb {
+  background: rgba(212, 175, 55, 0.3);
 }

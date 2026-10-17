@@ -1,15 +1,20 @@
-import { useState } from 'react'
+interface AudioControlsProps {
+  isListening?: boolean
+  onToggle?: () => void
+}
 
-export default function AudioControls() {
-  const [running, setRunning] = useState(false)
-
-  function handleClick() {
-    setRunning(!running)
-  }
-
+/**
+ * AudioControls Component
+ * 
+ * Provides the central START / STOP trigger button connected to the audio engine.
+ */
+export default function AudioControls({ isListening = false, onToggle }: AudioControlsProps) {
   return (
-    <button className="start-btn" onClick={handleClick}>
-      {running ? 'STOP' : 'START'}
+    <button
+      className={`start-btn ${isListening ? 'active' : ''}`}
+      onClick={onToggle}
+    >
+      {isListening ? 'STOP' : 'START'}
     </button>
   )
 }
