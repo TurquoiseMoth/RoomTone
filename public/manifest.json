@@ -1,0 +1,16 @@
+{
+  "name": "RoomTone — Acoustic Room Analyzer",
+  "short_name": "RoomTone",
+  "description": "Professional acoustic room analysis, real-time FFT spectrum, waveform oscilloscope, spectrogram, and ambient baseline monitor.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#070709",
+  "theme_color": "#D4AF37",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

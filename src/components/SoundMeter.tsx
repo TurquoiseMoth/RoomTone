@@ -1,127 +1,247 @@
-import { useEffect, useRef } from 'react'
-
-interface SoundMeterProps {
-  analyser: AnalyserNode | null
-  isListening?: boolean
-}
-
 /**
- * SoundMeter Component
+ * RoomTone — Sound Intensity & Level Measurements Component
  * 
  * Features:
- * - High-efficiency direct DOM mutation for 60fps animations (avoids React re-render thrashing)
- * - Decibel calculation with calibrated noise floor (-60dB to 0dB)
- * - Realistic ballistic response with rapid attack and smoothed exponential decay
- * - Throttled text updates so numeric readings don't flicker
+ * 1. Precision vertical digital dBFS meter (0 dBFS digital full scale down to -80 dBFS noise floor)
+ * 2. True RMS bar level fill + instantaneous peak-hold cap with ballistic decay
+ * 3. Leq (3-second moving average equivalent continuous level)
+ * 4. Noise floor estimate tracker marker
+ * 5. Session statistics: MIN, MAX, and AVG dBFS
+ * 6. Rolling 30-second level history sparkline strip-chart
+ * 7. Prominent acoustic science disclaimer: uncalibrated dBFS vs environmental SPL
+ * 8. Configurable warning thresholds: SILENT, QUIET, NORMAL, HOT, CLIPPING
  */
-export default function SoundMeter({ analyser, isListening = false }: SoundMeterProps) {
-  // Direct DOM refs to avoid 60 React re-renders per second
-  const fillRef = useRef<HTMLDivElement | null>(null)
-  const peakRef = useRef<HTMLDivElement | null>(null)
-  const readoutRef = useRef<HTMLDivElement | null>(null)
 
+import { useEffect, useRef } from 'react'
+import type { AcousticMetrics } from '../types/audio'
+
+interface SoundMeterProps {
+  isListening: boolean
+  metrics: AcousticMetrics
+  referenceOffsetDb?: number
+  onReferenceOffsetChange?: (offset: number) => void
+}
+
+export default function SoundMeter({
+  isListening,
+  metrics,
+  referenceOffsetDb = 0,
+  onReferenceOffsetChange,
+}: SoundMeterProps) {
+  const sparklineCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const levelHistoryRef = useRef<number[]>([])
+
+  // Draw sparkline history
   useEffect(() => {
-    if (!fillRef.current || !readoutRef.current) return
+    const canvas = sparklineCanvasRef.current
+    if (!canvas) return
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
 
-    if (!analyser || !isListening) {
-      if (fillRef.current) fillRef.current.style.height = '0%'
-      if (peakRef.current) peakRef.current.style.bottom = '0%'
-      if (readoutRef.current) readoutRef.current.textContent = 'OFF'
-      return
+    if (isListening) {
+      levelHistoryRef.current.push(metrics.rmsDbfs)
+      if (levelHistoryRef.current.length > 60) {
+        levelHistoryRef.current.shift()
+      }
     }
 
-    let animationFrameId: number
-    const bufferLength = analyser.fftSize
-    const timeDomainData = new Uint8Array(bufferLength)
+    const dpr = window.devicePixelRatio || 1
+    const width = canvas.width
+    const height = canvas.height
+    const history = levelHistoryRef.current
 
-    let peakHold = 0
-    let smoothedLevel = 0
-    let lastTextUpdate = 0
+    ctx.fillStyle = '#070709'
+    ctx.fillRect(0, 0, width, height)
 
-    function measure(timestamp: number) {
-      if (!analyser) return
+    if (history.length < 2) return
 
-      analyser.getByteTimeDomainData(timeDomainData)
+    // Draw baseline guideline
+    ctx.strokeStyle = 'rgba(212, 175, 55, 0.15)'
+    ctx.lineWidth = 1 * dpr
+    ctx.beginPath()
+    ctx.moveTo(0, height * 0.7)
+    ctx.lineTo(width, height * 0.7)
+    ctx.stroke()
 
-      // 1. Calculate Root Mean Square (RMS) of audio waveform
-      let sumSquares = 0
-      for (let i = 0; i < bufferLength; i++) {
-        const normalizedSample = (timeDomainData[i] - 128) / 128
-        sumSquares += normalizedSample * normalizedSample
-      }
-      const rms = Math.sqrt(sumSquares / bufferLength)
+    // Draw history trace
+    ctx.beginPath()
+    ctx.strokeStyle = '#D4AF37'
+    ctx.lineWidth = 1.5 * dpr
 
-      // 2. Convert to Decibels (-60dB studio noise floor to 0dB peak)
-      const clampedRms = Math.max(rms, 0.00001)
-      const db = 20 * Math.log10(clampedRms)
-      const currentLevel = Math.min(1, Math.max(0, (db + 60) / 60))
+    const stepX = width / (history.length - 1)
+    for (let i = 0; i < history.length; i++) {
+      const db = history[i]
+      const norm = Math.max(0, Math.min(1, (db + 80) / 80))
+      const x = i * stepX
+      const y = height - norm * (height - 4 * dpr) - 2 * dpr
 
-      // 3. Studio Ballistics: instantaneous attack, smooth decay
-      if (currentLevel > smoothedLevel) {
-        smoothedLevel = currentLevel // Instant jump on transients (0ms delay)
-      } else {
-        smoothedLevel += (currentLevel - smoothedLevel) * 0.15 // Gentle release
-      }
-
-      // 4. Peak hold line decay
-      if (smoothedLevel > peakHold) {
-        peakHold = smoothedLevel
-      } else {
-        peakHold = Math.max(0, peakHold - 0.008)
-      }
-
-      // 5. Direct DOM updates (zero React re-render overhead)
-      if (fillRef.current) {
-        fillRef.current.style.height = `${(smoothedLevel * 100).toFixed(1)}%`
-      }
-
-      if (peakRef.current) {
-        peakRef.current.style.bottom = `${(peakHold * 100).toFixed(1)}%`
-      }
-
-      // Throttle text readout to ~10 FPS for pleasant readability
-      if (timestamp - lastTextUpdate > 100 && readoutRef.current) {
-        lastTextUpdate = timestamp
-        readoutRef.current.textContent = `${Math.round(db)} dB`
-      }
-
-      animationFrameId = requestAnimationFrame(measure)
+      if (i === 0) ctx.moveTo(x, y)
+      else ctx.lineTo(x, y)
     }
+    ctx.stroke()
 
-    animationFrameId = requestAnimationFrame(measure)
+    // Fill under sparkline
+    ctx.lineTo(width, height)
+    ctx.lineTo(0, height)
+    ctx.closePath()
+    ctx.fillStyle = 'rgba(212, 175, 55, 0.08)'
+    ctx.fill()
+  }, [isListening, metrics.rmsDbfs])
 
-    return () => {
-      cancelAnimationFrame(animationFrameId)
-    }
-  }, [analyser, isListening])
+  // Calculate percentage heights for vertical meter (mapping -80 dBFS to 0 dBFS)
+  const rmsPercent = isListening
+    ? Math.max(0, Math.min(100, ((metrics.rmsDbfs + 80) / 80) * 100))
+    : 0
+
+  const peakPercent = isListening
+    ? Math.max(0, Math.min(100, ((metrics.peakDbfs + 80) / 80) * 100))
+    : 0
+
+  const noiseFloorPercent = isListening
+    ? Math.max(0, Math.min(100, ((metrics.noiseFloorDbfs + 80) / 80) * 100))
+    : 0
+
+  // Signal health color class
+  const healthBadgeClass =
+    metrics.signalHealth === 'clipping'
+      ? 'badge-clipping'
+      : metrics.signalHealth === 'hot'
+      ? 'badge-hot'
+      : metrics.signalHealth === 'optimal'
+      ? 'badge-optimal'
+      : 'badge-muted'
 
   return (
-    <div className="meter-container">
-      {/* Decibel Label at top */}
-      <div className="meter-header">RMS</div>
-
-      {/* Vertical Bar Track */}
-      <div className="meter-track">
-        {/* Dynamic Level Fill */}
-        <div ref={fillRef} className="meter-fill" style={{ height: '0%' }} />
-
-        {/* Studio Peak Hold Line */}
-        <div ref={peakRef} className="meter-peak-line" style={{ bottom: '0%' }} />
-
-        {/* Segmented meter ticks */}
-        <div className="meter-ticks">
-          <span>0</span>
-          <span>-12</span>
-          <span>-24</span>
-          <span>-36</span>
-          <span>-48</span>
-          <span>-60</span>
+    <div className="analyzer-panel sound-meter-panel">
+      {/* Header */}
+      <div className="panel-toolbar">
+        <div className="panel-title">
+          <span className="panel-icon">📶</span> SOUND LEVEL (dBFS)
+        </div>
+        <div className={`health-badge ${healthBadgeClass}`}>
+          {metrics.signalHealth.toUpperCase()}
         </div>
       </div>
 
-      {/* Numeric Readout at bottom */}
-      <div ref={readoutRef} className="meter-footer">
-        OFF
+      <div className="meter-content-body">
+        {/* Main Vertical Segmented Meter */}
+        <div className="meter-vertical-column">
+          <div className="meter-scale-labels">
+            <span>0</span>
+            <span>-6</span>
+            <span>-12</span>
+            <span>-24</span>
+            <span>-36</span>
+            <span>-48</span>
+            <span>-60</span>
+            <span>-80</span>
+          </div>
+
+          <div className="meter-vertical-track">
+            {/* Dynamic Fill */}
+            <div
+              className={`meter-bar-fill ${metrics.isClipping ? 'clipping' : ''}`}
+              style={{ height: `${rmsPercent.toFixed(1)}%` }}
+            />
+
+            {/* Peak Hold Cap Line */}
+            <div
+              className="meter-bar-peak"
+              style={{ bottom: `${peakPercent.toFixed(1)}%` }}
+            />
+
+            {/* Noise Floor Marker */}
+            <div
+              className="meter-noise-floor-line"
+              style={{ bottom: `${noiseFloorPercent.toFixed(1)}%` }}
+              title={`Estimated ambient noise floor: ${metrics.noiseFloorDbfs} dBFS`}
+            />
+          </div>
+        </div>
+
+        {/* Readouts & Statistics */}
+        <div className="meter-readouts-column">
+          <div className="readout-block highlight">
+            <span className="readout-label">RMS LEVEL</span>
+            <span className="readout-value text-gold">
+              {isListening ? `${metrics.rmsDbfs} dBFS` : 'OFF'}
+            </span>
+          </div>
+
+          <div className="readout-block">
+            <span className="readout-label">TRUE PEAK</span>
+            <span className="readout-value audio-readout">
+              {isListening ? `${metrics.peakDbfs} dBFS` : '--'}
+            </span>
+          </div>
+
+          <div className="readout-block">
+            <span className="readout-label">LEQ (3s AVG)</span>
+            <span className="readout-value audio-readout">
+              {isListening ? `${metrics.leqDbfs} dBFS` : '--'}
+            </span>
+          </div>
+
+          <div className="readout-block">
+            <span className="readout-label">NOISE FLOOR</span>
+            <span className="readout-value audio-readout">
+              {isListening ? `${metrics.noiseFloorDbfs} dBFS` : '--'}
+            </span>
+          </div>
+
+          {/* Session Min / Max / Avg */}
+          <div className="session-stats-grid">
+            <div className="mini-stat">
+              <span className="stat-name">MIN</span>
+              <span className="stat-val audio-readout">
+                {isListening ? `${metrics.sessionMinDbfs}` : '--'}
+              </span>
+            </div>
+            <div className="mini-stat">
+              <span className="stat-name">AVG</span>
+              <span className="stat-val audio-readout">
+                {isListening ? `${metrics.sessionAvgDbfs}` : '--'}
+              </span>
+            </div>
+            <div className="mini-stat">
+              <span className="stat-name">MAX</span>
+              <span className="stat-val audio-readout">
+                {isListening ? `${metrics.sessionMaxDbfs}` : '--'}
+              </span>
+            </div>
+          </div>
+
+          {/* Level History Sparkline Strip */}
+          <div className="sparkline-container">
+            <div className="sparkline-header">30s LEVEL HISTORY</div>
+            <canvas ref={sparklineCanvasRef} width={180} height={42} className="sparkline-canvas" />
+          </div>
+
+          {/* Reference Level Offset Slider */}
+          {onReferenceOffsetChange && (
+            <div className="reference-slider-box">
+              <div className="ref-slider-label">
+                <span>REF OFFSET</span>
+                <span className="audio-readout">{referenceOffsetDb > 0 ? `+${referenceOffsetDb}` : referenceOffsetDb} dB</span>
+              </div>
+              <input
+                type="range"
+                min="-20"
+                max="20"
+                step="1"
+                value={referenceOffsetDb}
+                onChange={(e) => onReferenceOffsetChange(Number(e.target.value))}
+                className="gold-slider"
+              />
+            </div>
+          )}
+
+          {/* Calibration Notice */}
+          <div className="meter-disclaimer">
+            <span className="disclaimer-icon">ℹ</span>
+            <span>Digital relative dBFS. Not calibrated environmental dB SPL.</span>
+          </div>
+        </div>
       </div>
     </div>
   )
