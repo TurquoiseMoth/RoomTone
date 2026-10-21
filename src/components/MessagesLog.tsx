@@ -1,15 +1,5 @@
-/**
- * RoomTone — Diagnostics & Messages Log Component
- * 
- * Features:
- * 1. Dedicated space without overlapping visualizations
- * 2. Deduplicates consecutive repeating system events
- * 3. Color codes errors (crimson), success/active (gold), and warnings (amber)
- * 4. Error explanation banner with one-click RETRY button
- * 5. Clear log action
- */
-
 import { useEffect, useRef } from 'react'
+import Icon from './Icon'
 
 interface MessagesLogProps {
   messages: string[]
@@ -49,7 +39,7 @@ export default function MessagesLog({
     <div className="analyzer-panel diagnostics-panel">
       <div className="panel-toolbar">
         <div className="panel-title">
-          <span className="panel-icon">📋</span> DIAGNOSTICS & SYSTEM LOG
+          <Icon name="log" className="panel-icon" /> DIAGNOSTICS &amp; SYSTEM LOG
         </div>
         {onClear && (
           <button className="text-link-btn" onClick={onClear} title="Clear diagnostic messages">
@@ -66,7 +56,8 @@ export default function MessagesLog({
           </div>
           {onRetry && (
             <button className="mini-btn retry-btn" onClick={onRetry}>
-              ↻ RETRY CONNECTION
+              <Icon name="refresh" className="btn-icon" />
+              RETRY CONNECTION
             </button>
           )}
         </div>

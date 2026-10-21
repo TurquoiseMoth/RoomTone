@@ -1,18 +1,6 @@
-/**
- * RoomTone — Analysis Controls & Settings Drawer Component
- * 
- * Configures:
- * 1. Web Audio Analyser FFT Size (256, 512, 1024, 2048, 4096)
- * 2. FFT Smoothing Time Constant (0.00 to 0.95)
- * 3. Default Frequency Scale (Logarithmic / Linear)
- * 4. Sound Event Detection Sensitivity & Cooldown
- * 5. Reference Calibration Offset (dB)
- * 6. Visible Panels Selector (Waveform, Spectrum, Spectrogram, Sound Meter, Patterns, Diagnostics)
- * 7. Reset all settings to factory acoustic studio defaults
- */
-
 import type { AudioSettings, PanelVisibility } from '../types/audio'
 import { DEFAULT_SETTINGS } from '../hooks/useAudioAnalyzer'
+import Icon from './Icon'
 
 interface AnalysisSettingsProps {
   isOpen: boolean
@@ -50,10 +38,10 @@ export default function AnalysisSettings({
       <div className="settings-drawer" onClick={(e) => e.stopPropagation()}>
         <div className="drawer-header">
           <div className="drawer-title">
-            <span className="panel-icon">⚙</span> ANALYSIS CONTROLS & SETTINGS
+            <Icon name="settings" className="panel-icon" /> ANALYSIS CONTROLS &amp; SETTINGS
           </div>
-          <button className="modal-close-btn" onClick={onClose}>
-            ✕
+          <button className="modal-close-btn" onClick={onClose} title="Close settings">
+            <Icon name="close" size={16} />
           </button>
         </div>
 
@@ -207,7 +195,8 @@ export default function AnalysisSettings({
         {/* Drawer Footer Actions */}
         <div className="drawer-footer">
           <button className="mini-btn" onClick={handleResetDefaults}>
-            ↺ RESET TO DEFAULTS
+            <Icon name="reset" className="btn-icon" />
+            RESET TO DEFAULTS
           </button>
           <button className="mini-btn action-btn" onClick={onClose}>
             DONE

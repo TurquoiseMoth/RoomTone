@@ -1,22 +1,3 @@
-/**
- * RoomTone — Acoustic Pattern Analysis & Sound Event Detection Component
- * 
- * Features:
- * 1. Psychoacoustic Feature Dashboard:
- *    - Spectral Centroid (perceived acoustic brightness in Hz)
- *    - Spectral Flatness (Wiener entropy: pure tone 0.0 -> white noise 1.0)
- *    - Spectral Bandwidth (spectral spread in Hz)
- *    - Low/High Balance (sub/bass rumble vs treble hiss ratio)
- *    - Stable Hum Detection (50Hz / 60Hz mains, 100/120Hz rectifier, HVAC)
- * 2. Environmental Baseline Monitor:
- *    - Establish Room Acoustic Baseline (4-second calibration)
- *    - Live delta comparator (+dB departure from baseline, spectral shift)
- * 3. Real-Time Sound Event Detection Stream:
- *    - Classifies transients, sustained noise, periodic pulses, speech formants
- *    - Sensitivity and cooldown controls
- *    - Manual event marking with custom annotation
- */
-
 import { useState } from 'react'
 import type {
   AcousticMetrics,
@@ -24,6 +5,7 @@ import type {
   RoomBaseline,
   AudioSettings,
 } from '../types/audio'
+import Icon from './Icon'
 
 interface AcousticPatternsProps {
   metrics: AcousticMetrics
@@ -77,7 +59,7 @@ export default function AcousticPatterns({
       {/* Panel Toolbar */}
       <div className="panel-toolbar">
         <div className="panel-title">
-          <span className="panel-icon">🔬</span> ACOUSTIC PATTERNS & EVENT DETECTION
+          <Icon name="patterns" className="panel-icon" /> ACOUSTIC PATTERNS &amp; EVENT DETECTION
         </div>
 
         <div className="panel-actions">
@@ -144,7 +126,9 @@ export default function AcousticPatterns({
 
           {/* Stable Hum Detection Alert */}
           <div className={`hum-detector-banner ${metrics.stableHumHz ? 'active' : ''}`}>
-            <span className="banner-icon">{metrics.stableHumHz ? '⚡' : '✓'}</span>
+            <span className="banner-icon">
+              <Icon name={metrics.stableHumHz ? 'bolt' : 'check'} />
+            </span>
             <div className="banner-text">
               <strong>{metrics.stableHumHz ? `STABLE HUM: ${metrics.stableHumHz} Hz` : 'NO PERSISTENT HUM'}</strong>
               <div className="banner-desc">

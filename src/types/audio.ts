@@ -1,13 +1,4 @@
-/**
- * RoomTone — Audio System & Analysis Types
- * 
- * Defines core types for:
- * 1. Web Audio graph nodes and device enumeration
- * 2. Real-time DSP measurements (RMS, Peak, dBFS, Centroid, Flatness)
- * 3. Acoustic sound event detection & classification
- * 4. Room acoustic baseline & environmental monitoring
- * 5. Session recording and local IndexedDB persistence
- */
+/** Shared types for the audio graph, DSP metrics, events and persistence. */
 
 export type AudioConnectionStatus =
   | 'disconnected'
@@ -35,12 +26,6 @@ export interface AudioNodes {
 export interface AudioSettings {
   fftSize: 256 | 512 | 1024 | 2048 | 4096
   smoothingTimeConstant: number
-  minDecibels: number
-  maxDecibels: number
-  frequencyScale: 'logarithmic' | 'linear'
-  waveformScale: 'auto' | 1 | 2 | 5 | 10
-  timeWindowMs: number
-  spectrogramDurationSec: number
   eventSensitivity: number // 1 to 10
   eventCooldownMs: number
   referenceLevelDb: number // User offset

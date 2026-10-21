@@ -1,21 +1,12 @@
 /**
- * RoomTone — Offline Storage & Data Export System
- * 
- * Powered by native IndexedDB (zero external dependencies).
- * Features:
- * 1. Persistent session storage (metadata, timeline points, events, optional audio recordings)
- * 2. Room baseline storage for environmental acoustic comparisons
- * 3. CSV export (time-series measurement data)
- * 4. JSON export (full session metadata + events)
- * 5. Storage quota estimation and safe cleanup
+ * IndexedDB-backed session storage plus CSV/JSON export helpers.
  */
 
-import type { SavedSession, RoomBaseline } from '../types/audio'
+import type { SavedSession } from '../types/audio'
 
 const DB_NAME = 'roomtone_acoustic_db'
 const DB_VERSION = 1
 const SESSIONS_STORE = 'sessions'
-const BASELINES_STORE = 'baselines'
 
 /**
  * Initializes and upgrades the IndexedDB database schema.
@@ -33,9 +24,6 @@ function openDatabase(): Promise<IDBDatabase> {
       const db = (event.target as IDBOpenDBRequest).result
       if (!db.objectStoreNames.contains(SESSIONS_STORE)) {
         db.createObjectStore(SESSIONS_STORE, { keyPath: 'id' })
-      }
-      if (!db.objectStoreNames.contains(BASELINES_STORE)) {
-        db.createObjectStore(BASELINES_STORE, { keyPath: 'id' })
       }
     }
 
@@ -86,51 +74,6 @@ export async function deleteSessionFromDB(id: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(SESSIONS_STORE, 'readwrite')
     const store = tx.objectStore(SESSIONS_STORE)
-    const request = store.delete(id)
-
-    request.onsuccess = () => resolve()
-    request.onerror = () => reject(request.error)
-  })
-}
-
-/**
- * Saves a room baseline profile for environmental comparison.
- */
-export async function saveRoomBaseline(baseline: RoomBaseline): Promise<void> {
-  const db = await openDatabase()
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(BASELINES_STORE, 'readwrite')
-    const store = tx.objectStore(BASELINES_STORE)
-    const request = store.put(baseline)
-
-    request.onsuccess = () => resolve()
-    request.onerror = () => reject(request.error)
-  })
-}
-
-/**
- * Retrieves all saved room baselines.
- */
-export async function getAllRoomBaselines(): Promise<RoomBaseline[]> {
-  const db = await openDatabase()
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(BASELINES_STORE, 'readonly')
-    const store = tx.objectStore(BASELINES_STORE)
-    const request = store.getAll()
-
-    request.onsuccess = () => resolve((request.result as RoomBaseline[]) || [])
-    request.onerror = () => reject(request.error)
-  })
-}
-
-/**
- * Deletes a room baseline by ID.
- */
-export async function deleteRoomBaseline(id: string): Promise<void> {
-  const db = await openDatabase()
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(BASELINES_STORE, 'readwrite')
-    const store = tx.objectStore(BASELINES_STORE)
     const request = store.delete(id)
 
     request.onsuccess = () => resolve()

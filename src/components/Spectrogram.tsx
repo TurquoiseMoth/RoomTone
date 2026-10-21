@@ -1,34 +1,20 @@
-/**
- * RoomTone — Continuous Spectrogram Sonogram Component
- * 
- * Features:
- * 1. Scrolling 2D time-frequency sonogram (Time on horizontal axis, Frequency on vertical)
- * 2. High-dynamic-range thermal palette (Dark obsidian -> Deep purple -> Amber -> Gold -> White)
- * 3. Highlights continuous tones (fans, HVAC hums) as horizontal bands and transient sounds as vertical stripes
- * 4. Configurable history window: 30s, 60s, or 120s
- * 5. Interactive freeze / unfreeze frame inspection
- * 6. Color intensity calibration scale / legend
- * 7. Clear & restart history buffer
- */
-
 import { useEffect, useRef, useState, useCallback } from 'react'
+import Icon from './Icon'
 
 interface SpectrogramProps {
   analyser: AnalyserNode | null
   isListening: boolean
   sampleRate: number
-  initialHistorySec?: 30 | 60 | 120
 }
 
 export default function Spectrogram({
   analyser,
   isListening,
   sampleRate,
-  initialHistorySec = 30,
 }: SpectrogramProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const [isFrozen, setIsFrozen] = useState(false)
-  const [historySec, setHistorySec] = useState<30 | 60 | 120>(initialHistorySec)
+  const [historySec, setHistorySec] = useState<30 | 60 | 120>(30)
   const [frequencyScale, setFrequencyScale] = useState<'log' | 'linear'>('log')
 
   // Secondary off-screen canvas for rolling history buffer
@@ -84,8 +70,8 @@ export default function Spectrogram({
     if (!offCtx) return
 
     let animationId: number
-    const binCount = analyser ? analyser.frequencyBinCount : 1024
-    const fftData = new Uint8Array(binCount)
+    let binCount = analyser ? analyser.frequencyBinCount : 1024
+    let fftData = new Uint8Array(binCount)
 
     /**
      * Maps normalized energy (0 to 255) to scientific amber thermal palette RGB
@@ -125,6 +111,13 @@ export default function Spectrogram({
         offscreen.height = height
         offCtx.fillStyle = '#070709'
         offCtx.fillRect(0, 0, width, height)
+      }
+
+      // Keep buffers in sync if the analyser FFT size changed at runtime
+      const currentBinCount = analyser ? analyser.frequencyBinCount : binCount
+      if (currentBinCount !== binCount || fftData.length !== currentBinCount) {
+        binCount = currentBinCount
+        fftData = new Uint8Array(currentBinCount)
       }
 
       if (!isFrozenRef.current && analyser && isListening) {
@@ -217,7 +210,7 @@ export default function Spectrogram({
       {/* Panel Toolbar */}
       <div className="panel-toolbar">
         <div className="panel-title">
-          <span className="panel-icon">🌊</span> TIME-FREQUENCY SPECTROGRAM
+          <Icon name="spectrogram" className="panel-icon" /> TIME-FREQUENCY SPECTROGRAM
         </div>
 
         <div className="panel-actions">
@@ -260,7 +253,8 @@ export default function Spectrogram({
             onClick={() => setIsFrozen(!isFrozen)}
             title="Freeze rolling waterfall to inspect continuous patterns"
           >
-            {isFrozen ? '▶ RESUME' : '⏸ FREEZE'}
+            <Icon name={isFrozen ? 'play' : 'pause'} className="btn-icon" />
+            {isFrozen ? 'RESUME' : 'FREEZE'}
           </button>
 
           {/* Clear */}
@@ -269,7 +263,8 @@ export default function Spectrogram({
             onClick={handleClear}
             title="Clear spectrogram history waterfall"
           >
-            ⌫ CLEAR
+            <Icon name="trash" className="btn-icon" />
+            CLEAR
           </button>
         </div>
       </div>
@@ -298,8 +293,8 @@ export default function Spectrogram({
 
       {/* Timeline Footnote */}
       <div className="panel-axis-footer">
-        <span>◀ PAST ({historySec}s ago)</span>
-        <span className="text-gold">TIME ELAPSED ➔</span>
+        <span>PAST ({historySec}s ago)</span>
+        <span className="text-gold">TIME ELAPSED</span>
         <span>NOW (LIVE)</span>
       </div>
     </div>

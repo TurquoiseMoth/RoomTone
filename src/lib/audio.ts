@@ -1,12 +1,6 @@
 /**
- * RoomTone — Web Audio Capture & Graph Engine
- * 
- * Manages:
- * 1. Hardware microphone enumeration and selection (Bluetooth earbuds, USB mics, built-in)
- * 2. Low-latency AudioContext graph lifecycle: [MediaStream] -> [Source] -> [AnalyserNode]
- * 3. Dynamic reconfiguration of FFT size and smoothing constants without audio stream drops
- * 4. Optional high-fidelity MediaRecorder session audio capture
- * 5. Detailed human-friendly permission and hardware error descriptions
+ * Web Audio capture graph: device enumeration, stream acquisition and the
+ * [MediaStream] -> [Source] -> [AnalyserNode] chain.
  */
 
 import type { AudioNodes, AudioInputDevice } from '../types/audio'
@@ -60,6 +54,51 @@ export function formatAudioError(err: unknown): string {
 }
 
 /**
+ * Attempts to open a raw (unprocessed) microphone stream for a specific device,
+ * progressively relaxing constraints so Bluetooth / USB / built-in devices all work.
+ *
+ * Fallback order:
+ *   1. exact device + fully disabled OS DSP (ideal for acoustic analysis)
+ *   2. exact device + browser-default processing (BT HFP devices often reject DSP flags)
+ *   3. default input + disabled DSP (deviceId rotated/unavailable — OverconstrainedError)
+ *   4. plain default `{ audio: true }` (last resort)
+ */
+async function openAudioStream(deviceId?: string): Promise<MediaStream> {
+  const rawDsp: MediaTrackConstraints = {
+    echoCancellation: false,
+    noiseSuppression: false,
+    autoGainControl: false,
+  }
+
+  const attempts: MediaStreamConstraints[] = []
+
+  if (deviceId) {
+    // Prefer an exact match but allow browsers to fall back if the id is a non-standard one
+    attempts.push({ audio: { ...rawDsp, deviceId: { exact: deviceId } } })
+    attempts.push({ audio: { deviceId: { exact: deviceId } } })
+    attempts.push({ audio: { ...rawDsp, deviceId: { ideal: deviceId } } })
+  }
+  attempts.push({ audio: rawDsp })
+  attempts.push({ audio: true })
+
+  let lastError: unknown = null
+  for (const constraints of attempts) {
+    try {
+      return await navigator.mediaDevices.getUserMedia(constraints)
+    } catch (err) {
+      lastError = err
+      const name = err instanceof Error ? err.name : ''
+      // Permission denial is terminal — retrying other constraints will not help
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
+        throw err
+      }
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error('Failed to open microphone stream.')
+}
+
+/**
  * Initializes microphone access with studio raw acoustic profile (disabling OS voice processing filters)
  * and builds the Web Audio analysis graph.
  */
@@ -68,17 +107,7 @@ export async function setupAudio(
   fftSize: 256 | 512 | 1024 | 2048 | 4096 = 2048,
   smoothingTimeConstant = 0.8
 ): Promise<AudioNodes> {
-  // Disable OS voice DSP (noise suppression, AEC, AGC) to analyze the authentic room acoustics
-  const audioConstraints: MediaTrackConstraints = {
-    echoCancellation: false,
-    noiseSuppression: false,
-    autoGainControl: false,
-    ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
-  }
-
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: audioConstraints,
-  })
+  const stream = await openAudioStream(deviceId)
 
   const AudioContextClass =
     window.AudioContext ||

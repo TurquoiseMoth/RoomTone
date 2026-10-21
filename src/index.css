@@ -1,21 +1,42 @@
-*{
-  font-family: "Bahnschrift", system-ui, sans-serif;
-  padding: 0;
-  margin: 0;
+*,
+*::before,
+*::after {
   box-sizing: border-box;
-  -webkit-user-select: none;
-  -ms-user-select: none;
-  user-select: none;
-  user-drag: none;
 }
 
-html,body{
+* {
+  padding: 0;
+  margin: 0;
+  font-family: "Bahnschrift", system-ui, sans-serif;
+}
+
+html,
+body {
   width: 100vw;
   height: 100vh;
   overflow: hidden;
-
   background-color: #070709;
   color: #D4AF37;
+}
+
+/* Chrome-like responsiveness: no accidental selection when interacting with
+   controls/canvases, but measurement readouts and inputs stay selectable. */
+button,
+select,
+label,
+nav,
+canvas {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+input,
+textarea,
+.audio-readout,
+.log-line,
+.canvas-tooltip {
+  -webkit-user-select: text;
+  user-select: text;
 }
 
 .audio-readout {

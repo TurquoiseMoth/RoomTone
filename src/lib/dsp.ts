@@ -1,13 +1,6 @@
 /**
- * RoomTone — Digital Signal Processing (DSP) & Acoustic Analysis Engine
- * 
- * Provides pure, zero-allocation algorithms for:
- * 1. Time-domain statistics: RMS, Peak, dBFS conversion, signal clipping detection
- * 2. Frequency-domain analysis: Sub-bin parabolic peak interpolation, musical note mapping
- * 3. Psychoacoustic metrics: Spectral Centroid (brightness), Spectral Flatness (Wiener entropy),
- *    Spectral Bandwidth, Low/High energy ratio
- * 4. Stable hum detection (50Hz / 60Hz mains, HVAC resonance)
- * 5. Sound event detection & classification (transient, sustained, periodic, speech-like)
+ * Pure DSP helpers: time/frequency-domain statistics, psychoacoustic metrics,
+ * hum detection and sound-event classification.
  */
 
 import type {

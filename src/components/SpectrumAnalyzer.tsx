@@ -1,28 +1,13 @@
-/**
- * RoomTone — Frequency Spectrum Analyzer Component
- * 
- * Features:
- * 1. Logarithmic (perceptual audio octave) and Linear scale modes
- * 2. Visual region shading: Sub-Bass, Bass, Midrange, High-Mid, Treble
- * 3. Dominant frequency readout with sub-bin precision and Western 12-TET musical note
- * 4. Prominent peak markers with Hz and dBFS badges
- * 5. Floating peak-hold line with gravity decay
- * 6. Running average spectrum overlay (ghost trace)
- * 7. Snapshot comparison mode: freeze a reference acoustic spectrum and overlay against live sound
- * 8. Frequency range zoom focus: Full (20Hz-20kHz), Bass (20Hz-500Hz), Mid (500Hz-4kHz), Treble (4k-20k)
- * 9. Interactive mouse hover crosshair with exact Hz, dBFS, and nearest note
- */
-
 import { useEffect, useRef, useState, useCallback } from 'react'
 import type { AcousticMetrics } from '../types/audio'
 import { linearToDBFS, frequencyToNote } from '../lib/dsp'
+import Icon from './Icon'
 
 interface SpectrumAnalyzerProps {
   analyser: AnalyserNode | null
   isListening: boolean
   sampleRate: number
   metrics: AcousticMetrics
-  initialScale?: 'logarithmic' | 'linear'
 }
 
 type FrequencyRange = 'full' | 'bass' | 'mid' | 'treble'
@@ -32,10 +17,9 @@ export default function SpectrumAnalyzer({
   isListening,
   sampleRate,
   metrics,
-  initialScale = 'logarithmic',
 }: SpectrumAnalyzerProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const [scaleType, setScaleType] = useState<'logarithmic' | 'linear'>(initialScale)
+  const [scaleType, setScaleType] = useState<'logarithmic' | 'linear'>('logarithmic')
   const [rangeFocus, setRangeFocus] = useState<FrequencyRange>('full')
   const [showAverage, setShowAverage] = useState(false)
   const [referenceSnapshot, setReferenceSnapshot] = useState<Uint8Array | null>(null)
@@ -51,6 +35,7 @@ export default function SpectrumAnalyzer({
   const rangeFocusRef = useRef(rangeFocus)
   const showAverageRef = useRef(showAverage)
   const referenceSnapshotRef = useRef(referenceSnapshot)
+  const metricsRef = useRef(metrics)
 
   useEffect(() => {
     scaleTypeRef.current = scaleType
@@ -67,6 +52,10 @@ export default function SpectrumAnalyzer({
   useEffect(() => {
     referenceSnapshotRef.current = referenceSnapshot
   }, [referenceSnapshot])
+
+  useEffect(() => {
+    metricsRef.current = metrics
+  }, [metrics])
 
   const captureSnapshot = useCallback(() => {
     if (analyser && isListening) {
@@ -232,7 +221,7 @@ export default function SpectrumAnalyzer({
         ctx.lineWidth = 1.5 * dpr
 
         for (let b = minBin; b <= maxBin; b++) {
-          const freq = (b * sampleRate) / analyser!.fftSize
+          const freq = (b * sampleRate) / activeFftSize
           const x = freqToX(freq)
           const mag = snap[b] / 255
           const y = height - mag * height * 0.9
@@ -251,7 +240,7 @@ export default function SpectrumAnalyzer({
         ctx.lineWidth = 1.5 * dpr
 
         for (let b = minBin; b <= maxBin; b++) {
-          const freq = (b * sampleRate) / analyser!.fftSize
+          const freq = (b * sampleRate) / activeFftSize
           const x = freqToX(freq)
           const mag = averageAccumulator[b] / 255
           const y = height - mag * height * 0.9
@@ -276,8 +265,8 @@ export default function SpectrumAnalyzer({
       const barStep = Math.max(1, Math.floor((maxBin - minBin) / (width / (4 * dpr))))
 
       for (let b = minBin; b <= maxBin; b += barStep) {
-        const freq = (b * sampleRate) / analyser!.fftSize
-        const nextFreq = ((b + barStep) * sampleRate) / analyser!.fftSize
+        const freq = (b * sampleRate) / activeFftSize
+        const nextFreq = ((b + barStep) * sampleRate) / activeFftSize
         const x = freqToX(freq)
         const nextX = freqToX(nextFreq)
         const barW = Math.max(2 * dpr, nextX - x - 1 * dpr)
@@ -315,9 +304,10 @@ export default function SpectrumAnalyzer({
       ctx.shadowBlur = 0
 
       // 8. Draw Top Peak Tags
-      if (metrics.topPeaks.length > 0 && isListening) {
+      const topPeaks = metricsRef.current.topPeaks
+      if (topPeaks.length > 0 && isListening) {
         ctx.font = `${8 * dpr}px Consolas, monospace`
-        metrics.topPeaks.forEach((pk) => {
+        topPeaks.forEach((pk) => {
           if (pk.frequencyHz >= minFreqHz && pk.frequencyHz <= maxFreqHz) {
             const x = freqToX(pk.frequencyHz)
             const y = height - ((pk.magnitudeDb + 80) / 80) * height * 0.9
@@ -360,7 +350,7 @@ export default function SpectrumAnalyzer({
       cancelAnimationFrame(animationId)
       resizeObserver.disconnect()
     }
-  }, [analyser, isListening, sampleRate, metrics])
+  }, [analyser, isListening, sampleRate])
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current
@@ -413,7 +403,7 @@ export default function SpectrumAnalyzer({
       {/* Panel Toolbar */}
       <div className="panel-toolbar">
         <div className="panel-title">
-          <span className="panel-icon">📊</span> FFT SPECTRUM ANALYZER
+          <Icon name="spectrum" className="panel-icon" /> FFT SPECTRUM ANALYZER
         </div>
 
         <div className="panel-actions">
@@ -475,7 +465,8 @@ export default function SpectrumAnalyzer({
               onClick={captureSnapshot}
               title="Capture current spectrum as reference ghost snapshot"
             >
-              📸 SNAPSHOT
+              <Icon name="snapshot" className="btn-icon" />
+              SNAPSHOT
             </button>
           )}
         </div>
@@ -505,7 +496,7 @@ export default function SpectrumAnalyzer({
           </span>
           {metrics.stableHumHz && (
             <span className="hud-badge text-amber">
-              ⚡ HUM DETECTED: {metrics.stableHumHz} Hz
+              <Icon name="bolt" className="inline-icon" /> HUM DETECTED: {metrics.stableHumHz} Hz
             </span>
           )}
         </div>

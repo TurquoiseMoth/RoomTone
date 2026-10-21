@@ -1,13 +1,6 @@
 /**
- * RoomTone — Primary Audio Analyzer Hook
- * 
- * Central coordinator for:
- * 1. Audio stream lifecycle & device hot-swapping (Bluetooth earbuds, USB, built-in)
- * 2. Connection state machine: disconnected -> requesting -> connecting -> active -> paused -> error
- * 3. Real-time acoustic metric extraction (RMS, Peak, dBFS, Centroid, Flatness, Hum)
- * 4. Sound-event detection loop with debounce and confidence classification
- * 5. Session timeline recorder and local IndexedDB persistence
- * 6. Environmental baseline calibration & deviation monitoring
+ * Central hook: audio lifecycle, metric extraction loop, event detection,
+ * baseline calibration and session recording.
  */
 
 import { useState, useRef, useEffect, useCallback } from 'react'
@@ -49,12 +42,6 @@ import { saveSessionToDB } from '../lib/storage'
 export const DEFAULT_SETTINGS: AudioSettings = {
   fftSize: 2048,
   smoothingTimeConstant: 0.8,
-  minDecibels: -100,
-  maxDecibels: 0,
-  frequencyScale: 'logarithmic',
-  waveformScale: 'auto',
-  timeWindowMs: 50,
-  spectrogramDurationSec: 30,
   eventSensitivity: 6,
   eventCooldownMs: 600,
   referenceLevelDb: 0,
@@ -108,6 +95,8 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
   // Room baseline for environmental monitoring
   const [currentBaseline, setCurrentBaseline] = useState<RoomBaseline | null>(null)
   const [isCalibratingBaseline, setIsCalibratingBaseline] = useState(false)
+  const isCalibratingBaselineRef = useRef(false)
+  const baselineTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const baselineBufferRef = useRef<{ rms: number[]; centroids: number[]; profiles: number[][] }>({
     rms: [],
     centroids: [],
@@ -130,6 +119,7 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
   const selectedDeviceIdRef = useRef(selectedDeviceId)
   const settingsRef = useRef(settings)
   const statusRef = useRef(status)
+  const isRecordingSessionRef = useRef(isRecordingSession)
 
   useEffect(() => {
     selectedDeviceIdRef.current = selectedDeviceId
@@ -142,6 +132,10 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
   useEffect(() => {
     statusRef.current = status
   }, [status])
+
+  useEffect(() => {
+    isRecordingSessionRef.current = isRecordingSession
+  }, [isRecordingSession])
 
   const log = useCallback(
     (msg: string) => {
@@ -172,6 +166,26 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
    * Stops audio capture and cleans up all hardware resources
    */
   const stop = useCallback(() => {
+    if (baselineTimeoutRef.current) {
+      clearTimeout(baselineTimeoutRef.current)
+      baselineTimeoutRef.current = null
+    }
+    isCalibratingBaselineRef.current = false
+    setIsCalibratingBaseline(false)
+
+    if (sessionRecorderRef.current) {
+      try {
+        sessionRecorderRef.current.recorder.stop()
+      } catch {
+        // Recorder may already be stopped
+      }
+      sessionRecorderRef.current = null
+    }
+    setIsRecordingSession(false)
+    sessionStartTimeRef.current = 0
+    sessionLevelsRef.current = []
+    leqHistoryRef.current = []
+
     if (nodesRef.current) {
       teardownAudio(nodesRef.current)
       nodesRef.current = null
@@ -215,9 +229,25 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
         const updatedDevices = await getAudioInputDevices()
         setDevices(updatedDevices)
 
-        const activeDevice = updatedDevices.find((d) => d.deviceId === targetDeviceId)
-        const deviceName = activeDevice ? activeDevice.label : 'Default Microphone'
+        // Resolve the device the browser ACTUALLY opened (may differ after fallback)
+        const openedTrack = nodes.stream.getAudioTracks()[0]
+        const openedSettings = openedTrack?.getSettings?.() || {}
+        const actualDeviceId = openedSettings.deviceId || targetDeviceId
+
+        const activeDevice = updatedDevices.find((d) => d.deviceId === actualDeviceId)
+        const deviceName = activeDevice ? activeDevice.label : openedTrack?.label || 'Default Microphone'
+
+        // Keep the UI selector in sync when the browser substituted a device
+        if (actualDeviceId && actualDeviceId !== selectedDeviceIdRef.current) {
+          setSelectedDeviceId(actualDeviceId)
+          selectedDeviceIdRef.current = actualDeviceId
+        }
+
+        const isBluetooth = /bluetooth|hands[- ]?free|headset|airpod|earbud|buds|wh-|wf-|bt/i.test(deviceName)
         log(`Active audio input: ${deviceName} (${nodes.context.sampleRate} Hz)`)
+        if (isBluetooth) {
+          log('Bluetooth input active (HFP/HSP). Note: BT mics often run mono at 8/16 kHz with OS processing.')
+        }
 
         // Handle browser or OS auto-suspension (e.g. laptop lid close / sleep)
         nodes.context.onstatechange = () => {
@@ -235,9 +265,14 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
         if (audioTracks.length > 0) {
           audioTracks[0].onended = () => {
             log('Audio input device disconnected unexpectedly')
+            // Teardown directly: stop() would overwrite the error status with 'disconnected'.
+            if (nodesRef.current) {
+              teardownAudio(nodesRef.current)
+              nodesRef.current = null
+            }
+            setAnalyser(null)
             setStatus('error')
             setErrorMessage('Audio device was disconnected.')
-            stop()
             void refreshDevices()
           }
         }
@@ -356,6 +391,7 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
 
     setIsRecordingSession(false)
     const duration = (Date.now() - sessionStartTimeRef.current) / 1000
+    sessionStartTimeRef.current = 0
 
     let audioBlob: Blob | undefined
     if (sessionRecorderRef.current) {
@@ -421,12 +457,18 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
         return
       }
 
+      if (baselineTimeoutRef.current) {
+        clearTimeout(baselineTimeoutRef.current)
+      }
       setIsCalibratingBaseline(true)
+      isCalibratingBaselineRef.current = true
       baselineBufferRef.current = { rms: [], centroids: [], profiles: [] }
       log(`Calibrating room acoustic baseline for "${roomName}"... (hold room silent for 4s)`)
 
-      setTimeout(() => {
+      baselineTimeoutRef.current = setTimeout(() => {
         setIsCalibratingBaseline(false)
+        isCalibratingBaselineRef.current = false
+        baselineTimeoutRef.current = null
         const buf = baselineBufferRef.current
         if (buf.rms.length === 0) return
 
@@ -537,14 +579,21 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
             (leqHistoryRef.current.reduce((a, b) => a + b, 0) / leqHistoryRef.current.length) * 10
           ) / 10
 
-        // Session Min/Max/Avg tracking
-        sessionLevelsRef.current.push(rmsDbfs)
-        const sessionMin = Math.min(...sessionLevelsRef.current)
-        const sessionMax = Math.max(...sessionLevelsRef.current)
-        const sessionAvgDbfs =
-          Math.round(
-            (sessionLevelsRef.current.reduce((a, b) => a + b, 0) / sessionLevelsRef.current.length) * 10
-          ) / 10
+        // Session Min/Max/Avg tracking (capped to avoid unbounded growth)
+        const levels = sessionLevelsRef.current
+        levels.push(rmsDbfs)
+        if (levels.length > 1200) levels.shift()
+        let sessionMin = Infinity
+        let sessionMax = -Infinity
+        let levelSum = 0
+        for (const lv of levels) {
+          if (lv < sessionMin) sessionMin = lv
+          if (lv > sessionMax) sessionMax = lv
+          levelSum += lv
+        }
+        if (!Number.isFinite(sessionMin)) sessionMin = -100
+        if (!Number.isFinite(sessionMax)) sessionMax = -100
+        const sessionAvgDbfs = levels.length > 0 ? Math.round((levelSum / levels.length) * 10) / 10 : -100
 
         // Estimate noise floor (10th percentile of recent levels)
         const sortedLeq = [...leqHistoryRef.current].sort((a, b) => a - b)
@@ -603,15 +652,26 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
           }
         }
 
-        // Baseline calibration accumulation
-        if (baselineBufferRef.current) {
-          baselineBufferRef.current.rms.push(rmsDbfs)
-          baselineBufferRef.current.centroids.push(spectralCentroidHz)
-          baselineBufferRef.current.profiles.push(Array.from(fftBuffer.slice(0, 64)))
+        // Baseline calibration accumulation (only while a calibration is running)
+        if (isCalibratingBaselineRef.current) {
+          const buf = baselineBufferRef.current
+          buf.rms.push(rmsDbfs)
+          buf.centroids.push(spectralCentroidHz)
+          buf.profiles.push(Array.from(fftBuffer.slice(0, 64)))
+          // Safety cap: ~20 FPS * 5s = 100 frames max
+          if (buf.rms.length > 120) {
+            buf.rms.shift()
+            buf.centroids.shift()
+            buf.profiles.shift()
+          }
         }
 
-        // Session timeline recording sampled every 250ms
-        if (sessionStartTimeRef.current > 0 && timestamp - lastTimelineSample > 250) {
+        // Session timeline recording sampled every 250ms while a session runs
+        if (
+          isRecordingSessionRef.current &&
+          sessionStartTimeRef.current > 0 &&
+          timestamp - lastTimelineSample > 250
+        ) {
           lastTimelineSample = timestamp
           const offsetSec = (Date.now() - sessionStartTimeRef.current) / 1000
           setSessionDurationSec(offsetSec)
@@ -663,6 +723,9 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
   // Cleanup on unmount
   useEffect(() => {
     return () => {
+      if (baselineTimeoutRef.current) {
+        clearTimeout(baselineTimeoutRef.current)
+      }
       if (nodesRef.current) {
         teardownAudio(nodesRef.current)
       }

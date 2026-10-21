@@ -1,18 +1,3 @@
-/**
- * RoomTone — Professional Acoustic Room Analyzer
- * 
- * Orchestrates:
- * 1. Top Header: Device Selector, Connection Status, Sample Rate, View Mode Navigation, Master Start/Stop
- * 2. Visualizer Workspace:
- *    - MULTI-VIEW: Quad-studio paneling (Waveform, Spectrum, Spectrogram, Meter, Patterns, Diagnostics)
- *    - WAVEFORM: Dedicated full-screen oscilloscope
- *    - SPECTRUM: Dedicated full-screen FFT frequency analyzer
- *    - SPECTROGRAM: Dedicated full-screen waterfall sonogram
- *    - PATTERNS: Dedicated psychoacoustics & room baseline calibration dashboard
- *    - SESSIONS: Saved sessions browser, timeline replay scrubber, comparison, CSV/JSON export
- * 3. Settings Drawer: Dynamic FFT size, smoothing, sensitivity, reference levels, panel toggles
- */
-
 import { useState, useCallback, useEffect } from 'react'
 import './App.css'
 import DeviceSelector from './components/DeviceSelector'
@@ -24,6 +9,7 @@ import AcousticPatterns from './components/AcousticPatterns'
 import SessionManager from './components/SessionManager'
 import AnalysisSettings from './components/AnalysisSettings'
 import MessagesLog from './components/MessagesLog'
+import Icon from './components/Icon'
 import { useAudioAnalyzer } from './hooks/useAudioAnalyzer'
 import type { ViewMode, PanelVisibility } from './types/audio'
 
@@ -164,7 +150,8 @@ function App() {
             onClick={toggle}
             title={isListening ? 'Stop audio capture' : 'Start audio capture'}
           >
-            {isListening ? '■ STOP CAPTURE' : '▶ START CAPTURE'}
+            <Icon name={isListening ? 'stop' : 'play'} className="btn-icon" />
+            {isListening ? 'STOP CAPTURE' : 'START CAPTURE'}
           </button>
 
           {/* Settings Drawer Button */}
@@ -173,7 +160,7 @@ function App() {
             onClick={() => setIsSettingsOpen(true)}
             title="Analysis settings & display options"
           >
-            ⚙
+            <Icon name="settings" size={16} />
           </button>
 
           {/* Fullscreen Toggle */}
@@ -182,7 +169,7 @@ function App() {
             onClick={toggleFullscreen}
             title={isFullscreen ? 'Exit fullscreen' : 'Distraction-free fullscreen'}
           >
-            {isFullscreen ? '⤦' : '⛶'}
+            <Icon name={isFullscreen ? 'exitFullscreen' : 'fullscreen'} size={16} />
           </button>
         </div>
       </header>
@@ -198,7 +185,7 @@ function App() {
                   analyser={analyser}
                   isListening={status === 'active'}
                   events={events}
-                  initialScale={settings.waveformScale}
+                  sampleRate={sampleRate}
                 />
               </div>
             )}
@@ -210,7 +197,6 @@ function App() {
                   isListening={status === 'active'}
                   sampleRate={sampleRate}
                   metrics={metrics}
-                  initialScale={settings.frequencyScale}
                 />
               </div>
             )}
@@ -236,7 +222,6 @@ function App() {
                   analyser={analyser}
                   isListening={status === 'active'}
                   sampleRate={sampleRate}
-                  initialHistorySec={settings.spectrogramDurationSec as 30 | 60 | 120}
                 />
               </div>
             )}
@@ -277,7 +262,7 @@ function App() {
               analyser={analyser}
               isListening={status === 'active'}
               events={events}
-              initialScale={settings.waveformScale}
+              sampleRate={sampleRate}
             />
           </div>
         )}
@@ -289,7 +274,6 @@ function App() {
               isListening={status === 'active'}
               sampleRate={sampleRate}
               metrics={metrics}
-              initialScale={settings.frequencyScale}
             />
           </div>
         )}
@@ -300,7 +284,6 @@ function App() {
               analyser={analyser}
               isListening={status === 'active'}
               sampleRate={sampleRate}
-              initialHistorySec={settings.spectrogramDurationSec as 30 | 60 | 120}
             />
           </div>
         )}

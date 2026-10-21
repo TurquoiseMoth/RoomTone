@@ -1,35 +1,23 @@
-/**
- * RoomTone — Live Waveform Oscilloscope Component
- * 
- * Features:
- * 1. High-precision time-domain signal rendering via getFloatTimeDomainData
- * 2. Center reference line (0.0 V) with quiet-room anti-jitter deadband
- * 3. Auto-gain amplitude scaling and manual fixed scales (1x, 2x, 5x, 10x)
- * 4. Interactive freeze / unfreeze frame inspection
- * 5. Interactive crosshair cursor displaying sample offset (ms) and amplitude
- * 6. Peak-to-peak amplitude HUD readout
- * 7. Sound event markers projected along the timeline
- */
-
 import { useEffect, useRef, useState, useCallback } from 'react'
 import type { SoundEvent } from '../types/audio'
+import Icon from './Icon'
 
 interface WaveformProps {
   analyser: AnalyserNode | null
   isListening: boolean
   events?: SoundEvent[]
-  initialScale?: 'auto' | 1 | 2 | 5 | 10
+  sampleRate?: number
 }
 
 export default function Waveform({
   analyser,
   isListening,
   events = [],
-  initialScale = 'auto',
+  sampleRate = 48000,
 }: WaveformProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const [isFrozen, setIsFrozen] = useState(false)
-  const [scaleMode, setScaleMode] = useState<'auto' | 1 | 2 | 5 | 10>(initialScale)
+  const [scaleMode, setScaleMode] = useState<'auto' | 1 | 2 | 5 | 10>('auto')
   const [hoverInfo, setHoverInfo] = useState<{ ms: number; amplitude: number; x: number; y: number } | null>(null)
   const [peakDisplay, setPeakDisplay] = useState<number>(0)
 
@@ -37,6 +25,7 @@ export default function Waveform({
   const frozenBufferRef = useRef<Float32Array | null>(null)
   const isFrozenRef = useRef(isFrozen)
   const scaleModeRef = useRef(scaleMode)
+  const eventsRef = useRef(events)
 
   useEffect(() => {
     isFrozenRef.current = isFrozen
@@ -45,6 +34,10 @@ export default function Waveform({
   useEffect(() => {
     scaleModeRef.current = scaleMode
   }, [scaleMode])
+
+  useEffect(() => {
+    eventsRef.current = events
+  }, [events])
 
   const handleClear = useCallback(() => {
     frozenBufferRef.current = null
@@ -163,10 +156,11 @@ export default function Waveform({
       ctx.shadowBlur = 0 // Reset shadow
 
       // 6. Draw Event Markers
-      if (events.length > 0 && isListening) {
+      const liveEvents = eventsRef.current
+      if (liveEvents.length > 0 && isListening) {
         ctx.fillStyle = '#FFF5C2'
         ctx.font = `${9 * dpr}px Bahnschrift, system-ui`
-        const recentEvents = events.slice(0, 3)
+        const recentEvents = liveEvents.slice(0, 3)
         recentEvents.forEach((ev, idx) => {
           const markerX = width - (idx + 1) * (60 * dpr)
           ctx.strokeStyle = 'rgba(255, 245, 194, 0.7)'
@@ -175,7 +169,7 @@ export default function Waveform({
           ctx.lineTo(markerX, height - 10 * dpr)
           ctx.stroke()
 
-          ctx.fillText(`⚡ ${ev.label.slice(0, 10)}`, markerX + 4 * dpr, 20 * dpr + idx * 12 * dpr)
+          ctx.fillText(ev.label.slice(0, 10), markerX + 4 * dpr, 20 * dpr + idx * 12 * dpr)
         })
       }
 
@@ -200,7 +194,7 @@ export default function Waveform({
       cancelAnimationFrame(animationId)
       resizeObserver.disconnect()
     }
-  }, [analyser, isListening, events])
+  }, [analyser, isListening])
 
   const toggleFreeze = () => {
     if (!isFrozen && analyser) {
@@ -222,7 +216,7 @@ export default function Waveform({
     const mouseY = e.clientY - rect.top
 
     const normX = Math.max(0, Math.min(1, mouseX / rect.width))
-    const totalMs = (analyser.fftSize / 48000) * 1000
+    const totalMs = (analyser.fftSize / sampleRate) * 1000
     const currentMs = Math.round(normX * totalMs * 10) / 10
 
     const normY = (rect.height / 2 - mouseY) / (rect.height / 2)
@@ -240,7 +234,7 @@ export default function Waveform({
       {/* Panel Top Toolbar */}
       <div className="panel-toolbar">
         <div className="panel-title">
-          <span className="panel-icon">∿</span> LIVE OSCILLOSCOPE WAVEFORM
+          <Icon name="waveform" className="panel-icon" /> LIVE OSCILLOSCOPE WAVEFORM
         </div>
 
         <div className="panel-actions">
@@ -265,7 +259,8 @@ export default function Waveform({
             onClick={toggleFreeze}
             title="Freeze waveform frame for detailed inspection"
           >
-            {isFrozen ? '▶ RESUME' : '⏸ FREEZE'}
+            <Icon name={isFrozen ? 'play' : 'pause'} className="btn-icon" />
+            {isFrozen ? 'RESUME' : 'FREEZE'}
           </button>
 
           {/* Clear */}
@@ -274,7 +269,8 @@ export default function Waveform({
             onClick={handleClear}
             title="Clear and reset waveform trace"
           >
-            ⌫ CLEAR
+            <Icon name="trash" className="btn-icon" />
+            CLEAR
           </button>
         </div>
       </div>

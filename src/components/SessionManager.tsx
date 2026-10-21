@@ -1,16 +1,3 @@
-/**
- * RoomTone — Session Recording, Timeline Replay & Data Export Component
- * 
- * Features:
- * 1. Start/Stop session recording with optional raw audio capture
- * 2. Browse saved sessions from local IndexedDB (zero cloud / 100% offline)
- * 3. Side-by-side comparison of two saved sessions
- * 4. Interactive timeline scrubber to inspect recorded acoustic history
- * 5. One-click CSV export (time-series data) and JSON export (metadata & events)
- * 6. Local storage quota estimation indicator
- * 7. Rename & delete session records
- */
-
 import { useState, useEffect, useCallback } from 'react'
 import type { SavedSession } from '../types/audio'
 import {
@@ -22,6 +9,7 @@ import {
   exportSessionAudio,
   getStorageEstimate,
 } from '../lib/storage'
+import Icon from './Icon'
 
 interface SessionManagerProps {
   isRecordingSession: boolean
@@ -110,17 +98,33 @@ export default function SessionManager({
     }
   }
 
-  // Current timeline point during scrubber replay
-  const currentReplayPoint = inspectingSession?.timeline.find(
-    (p) => Math.abs(p.timeOffsetSec - replayTimeOffset) < 0.25
-  ) || inspectingSession?.timeline[0]
+  // Effective duration must reflect the actual timeline even if durationSeconds is stale/0
+  const timelineEndSec =
+    inspectingSession && inspectingSession.timeline.length > 0
+      ? inspectingSession.timeline[inspectingSession.timeline.length - 1].timeOffsetSec
+      : 0
+  const effectiveDurationSec = Math.max(
+    inspectingSession?.durationSeconds || 0,
+    timelineEndSec,
+    0.1
+  )
+
+  // Current timeline point during scrubber replay (nearest sample to the cursor)
+  const currentReplayPoint = inspectingSession?.timeline.length
+    ? inspectingSession.timeline.reduce((closest, p) =>
+        Math.abs(p.timeOffsetSec - replayTimeOffset) <
+        Math.abs(closest.timeOffsetSec - replayTimeOffset)
+          ? p
+          : closest
+      )
+    : undefined
 
   return (
     <div className="analyzer-panel sessions-panel">
       {/* Panel Toolbar */}
       <div className="panel-toolbar">
         <div className="panel-title">
-          <span className="panel-icon">💾</span> SAVED SESSIONS & DATA EXPORT
+          <Icon name="sessions" className="panel-icon" /> SAVED SESSIONS &amp; DATA EXPORT
         </div>
 
         <div className="panel-actions">
@@ -137,14 +141,16 @@ export default function SessionManager({
 
           {isRecordingSession ? (
             <button className="mini-btn action-btn recording-pulse" onClick={handleStop}>
-              ⏹ STOP RECORDING ({sessionDurationSec.toFixed(1)}s)
+              <Icon name="stop" className="btn-icon" />
+              STOP RECORDING ({sessionDurationSec.toFixed(1)}s)
             </button>
           ) : (
             <button
               className="mini-btn action-btn active"
               onClick={() => onStartRecording(sessionName, recordRawAudio)}
             >
-              ⏺ START RECORDING SESSION
+              <Icon name="record" className="btn-icon" />
+              START RECORDING SESSION
             </button>
           )}
 
@@ -255,14 +261,14 @@ export default function SessionManager({
                 <div className="scrubber-header">
                   <span>TIMELINE REPLAY</span>
                   <span className="audio-readout">
-                    {replayTimeOffset.toFixed(2)}s / {inspectingSession.durationSeconds.toFixed(1)}s
+                    {replayTimeOffset.toFixed(2)}s / {effectiveDurationSec.toFixed(1)}s
                   </span>
                 </div>
 
                 <input
                   type="range"
                   min="0"
-                  max={Math.max(0.1, inspectingSession.durationSeconds)}
+                  max={effectiveDurationSec}
                   step="0.25"
                   value={replayTimeOffset}
                   onChange={(e) => setReplayTimeOffset(Number(e.target.value))}
@@ -321,8 +327,12 @@ export default function SessionManager({
           <div className="modal-window comparison-modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <span>COMPARE SESSIONS</span>
-              <button className="modal-close-btn" onClick={() => setIsComparing(false)}>
-                ✕
+              <button
+                className="modal-close-btn"
+                onClick={() => setIsComparing(false)}
+                title="Close comparison"
+              >
+                <Icon name="close" size={16} />
               </button>
             </div>
 

@@ -1,19 +1,6 @@
-/**
- * RoomTone — Sound Intensity & Level Measurements Component
- * 
- * Features:
- * 1. Precision vertical digital dBFS meter (0 dBFS digital full scale down to -80 dBFS noise floor)
- * 2. True RMS bar level fill + instantaneous peak-hold cap with ballistic decay
- * 3. Leq (3-second moving average equivalent continuous level)
- * 4. Noise floor estimate tracker marker
- * 5. Session statistics: MIN, MAX, and AVG dBFS
- * 6. Rolling 30-second level history sparkline strip-chart
- * 7. Prominent acoustic science disclaimer: uncalibrated dBFS vs environmental SPL
- * 8. Configurable warning thresholds: SILENT, QUIET, NORMAL, HOT, CLIPPING
- */
-
 import { useEffect, useRef } from 'react'
 import type { AcousticMetrics } from '../types/audio'
+import Icon from './Icon'
 
 interface SoundMeterProps {
   isListening: boolean
@@ -116,7 +103,7 @@ export default function SoundMeter({
       {/* Header */}
       <div className="panel-toolbar">
         <div className="panel-title">
-          <span className="panel-icon">📶</span> SOUND LEVEL (dBFS)
+          <Icon name="meter" className="panel-icon" /> SOUND LEVEL (dBFS)
         </div>
         <div className={`health-badge ${healthBadgeClass}`}>
           {metrics.signalHealth.toUpperCase()}
@@ -238,7 +225,9 @@ export default function SoundMeter({
 
           {/* Calibration Notice */}
           <div className="meter-disclaimer">
-            <span className="disclaimer-icon">ℹ</span>
+            <span className="disclaimer-icon">
+              <Icon name="warning" size={12} />
+            </span>
             <span>Digital relative dBFS. Not calibrated environmental dB SPL.</span>
           </div>
         </div>

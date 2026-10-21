@@ -1,15 +1,5 @@
-/**
- * RoomTone — Audio Input Device Selector & Engine Status Header
- * 
- * Features:
- * 1. Audio input hardware selection (Bluetooth earbuds, USB microphones, built-in)
- * 2. Real-time connection status badge (Disconnected, Requesting, Connecting, Active, Paused, Error)
- * 3. Sample rate indicator (e.g., 48000 Hz)
- * 4. Scan for new Bluetooth/USB audio devices
- * 5. One-click Pause/Resume and Quick Mute
- */
-
 import type { AudioInputDevice, AudioConnectionStatus } from '../types/audio'
+import Icon from './Icon'
 
 interface DeviceSelectorProps {
   devices: AudioInputDevice[]
@@ -23,7 +13,7 @@ interface DeviceSelectorProps {
   onStop?: () => void
 }
 
-function getDeviceIcon(label: string): string {
+function getDeviceIconName(label: string): 'headphones' | 'mic' {
   const lower = label.toLowerCase()
   if (
     lower.includes('bluetooth') ||
@@ -35,12 +25,9 @@ function getDeviceIcon(label: string): string {
     lower.includes('wh-') ||
     lower.includes('wf-')
   ) {
-    return '🎧'
+    return 'headphones'
   }
-  if (lower.includes('usb') || lower.includes('yeti') || lower.includes('shure')) {
-    return '🎙️'
-  }
-  return '🎤'
+  return 'mic'
 }
 
 export default function DeviceSelector({
@@ -55,7 +42,7 @@ export default function DeviceSelector({
   onStop,
 }: DeviceSelectorProps) {
   const currentDevice = devices.find((d) => d.deviceId === selectedDeviceId)
-  const currentIcon = currentDevice ? getDeviceIcon(currentDevice.label) : '🎙️'
+  const currentIcon = currentDevice ? getDeviceIconName(currentDevice.label) : 'mic'
 
   const statusLabel =
     status === 'active'
@@ -86,7 +73,9 @@ export default function DeviceSelector({
       {/* Device Picker Section */}
       <div className="device-picker-group">
         <div className="device-select-wrapper">
-          <span className="device-icon-preview">{currentIcon}</span>
+          <span className="device-icon-preview">
+            <Icon name={currentIcon} size={15} />
+          </span>
           <select
             className="device-select"
             value={selectedDeviceId}
@@ -96,14 +85,11 @@ export default function DeviceSelector({
             {devices.length === 0 ? (
               <option value="">Default Input (Click Start to detect)</option>
             ) : (
-              devices.map((device, index) => {
-                const icon = getDeviceIcon(device.label)
-                return (
-                  <option key={device.deviceId || index} value={device.deviceId}>
-                    {icon} {device.label || `Microphone ${index + 1}`}
-                  </option>
-                )
-              })
+              devices.map((device, index) => (
+                <option key={device.deviceId || index} value={device.deviceId}>
+                  {device.label || `Microphone ${index + 1}`}
+                </option>
+              ))
             )}
           </select>
 
@@ -114,7 +100,7 @@ export default function DeviceSelector({
               onClick={onRefresh}
               title="Rescan connected audio devices"
             >
-              ↻
+              <Icon name="refresh" size={14} />
             </button>
           )}
         </div>
@@ -136,17 +122,17 @@ export default function DeviceSelector({
         {/* Quick Pause / Resume */}
         {status === 'active' && onPause && (
           <button className="mini-btn action-btn" onClick={onPause} title="Pause audio stream">
-            ⏸ PAUSE
+            <Icon name="pause" className="btn-icon" /> PAUSE
           </button>
         )}
         {status === 'paused' && onResume && (
           <button className="mini-btn action-btn" onClick={onResume} title="Resume audio stream">
-            ▶ RESUME
+            <Icon name="play" className="btn-icon" /> RESUME
           </button>
         )}
         {(status === 'active' || status === 'paused') && onStop && (
           <button className="mini-btn mute-btn" onClick={onStop} title="Immediate mute & stop capture">
-            ✕ MUTE
+            <Icon name="close" className="btn-icon" /> MUTE
           </button>
         )}
       </div>
