@@ -1,20 +1,68 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
-import type { AcousticMetrics } from '../types/audio'
-import { linearToDBFS, frequencyToNote } from '../lib/dsp'
+import type { AcousticMetrics, AudioConnectionStatus } from '../types/audio'
+import { frequencyToNote, clamp } from '../lib/dsp'
+import {
+  DB_TICKS,
+  MAX_DECIBEL,
+  MIN_DECIBEL,
+  decibelToY,
+  formatFrequency,
+  frequencyToX,
+  getFrequencyTicks,
+  yToDecibel,
+  xToFrequency,
+  type FrequencyScale,
+} from '../lib/scales'
 import Icon from './Icon'
 
 interface SpectrumAnalyzerProps {
   analyser: AnalyserNode | null
   isListening: boolean
+  status?: AudioConnectionStatus
   sampleRate: number
   metrics: AcousticMetrics
 }
 
 type FrequencyRange = 'full' | 'bass' | 'mid' | 'treble'
 
+interface ReferenceSnapshot {
+  data: Float32Array
+  fftSize: number
+  sampleRate: number
+  capturedAt: number
+}
+
+function getFrequencyBounds(
+  range: FrequencyRange,
+  sampleRate: number
+): { minHz: number; maxHz: number } {
+  const nyquist = sampleRate / 2
+  if (range === 'bass') return { minHz: 20, maxHz: Math.min(500, nyquist) }
+  if (range === 'mid') return { minHz: 300, maxHz: Math.min(4000, nyquist) }
+  if (range === 'treble') return { minHz: 3000, maxHz: Math.min(20000, nyquist) }
+  return { minHz: 20, maxHz: Math.min(20000, nyquist) }
+}
+
+function statusText(status: AudioConnectionStatus): string {
+  switch (status) {
+    case 'active':
+      return 'LIVE'
+    case 'paused':
+      return 'PAUSED'
+    case 'requesting':
+    case 'connecting':
+      return 'CONNECTING'
+    case 'error':
+      return 'ERROR'
+    default:
+      return 'OFFLINE'
+  }
+}
+
 export default function SpectrumAnalyzer({
   analyser,
   isListening,
+  status = 'disconnected',
   sampleRate,
   metrics,
 }: SpectrumAnalyzerProps) {
@@ -22,7 +70,7 @@ export default function SpectrumAnalyzer({
   const [scaleType, setScaleType] = useState<'logarithmic' | 'linear'>('logarithmic')
   const [rangeFocus, setRangeFocus] = useState<FrequencyRange>('full')
   const [showAverage, setShowAverage] = useState(false)
-  const [referenceSnapshot, setReferenceSnapshot] = useState<Uint8Array | null>(null)
+  const [referenceSnapshot, setReferenceSnapshot] = useState<ReferenceSnapshot | null>(null)
   const [hoverData, setHoverData] = useState<{
     freqHz: number
     dbfs: number
@@ -58,16 +106,22 @@ export default function SpectrumAnalyzer({
   }, [metrics])
 
   const captureSnapshot = useCallback(() => {
-    if (analyser && isListening) {
-      const snap = new Uint8Array(analyser.frequencyBinCount)
-      analyser.getByteFrequencyData(snap)
-      setReferenceSnapshot(snap)
-    }
-  }, [analyser, isListening])
+    if (!analyser || !isListening) return
+    const snap = new Float32Array(analyser.frequencyBinCount)
+    analyser.getFloatFrequencyData(snap)
+    setReferenceSnapshot({
+      data: snap,
+      fftSize: analyser.fftSize,
+      sampleRate,
+      capturedAt: Date.now(),
+    })
+  }, [analyser, isListening, sampleRate])
 
-  const clearSnapshot = useCallback(() => {
-    setReferenceSnapshot(null)
-  }, [])
+  const frequencyScale: FrequencyScale = scaleType === 'linear' ? 'linear' : 'log'
+  const bounds = getFrequencyBounds(rangeFocus, sampleRate)
+  const allAxisTicks = getFrequencyTicks(bounds.minHz, bounds.maxHz, frequencyScale)
+  const axisStep = Math.max(1, Math.ceil(allAxisTicks.length / 7))
+  const axisTicks = allAxisTicks.filter((_, index) => index % axisStep === 0).slice(0, 7)
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -75,133 +129,98 @@ export default function SpectrumAnalyzer({
     const ctx = canvas.getContext('2d')
     if (!ctx) return
 
-    let animationId: number
-    let binCount = analyser ? analyser.frequencyBinCount : 1024
-    let fftData = new Uint8Array(binCount)
-    let peakHoldData = new Float32Array(binCount)
-    let peakVelocities = new Float32Array(binCount)
-    let averageAccumulator = new Float32Array(binCount)
-    let avgCount = 0
+    let animationId = 0
+    let fftData = new Float32Array(analyser?.frequencyBinCount ?? 1024)
+    let peakHoldData = new Float32Array(fftData.length)
+    let peakVelocities = new Float32Array(fftData.length)
+    let averagePower = new Float32Array(fftData.length)
+    let averageCount = 0
 
-    function render() {
-      if (!canvas || !ctx) return
-
-      const activeFftSize = analyser ? analyser.fftSize : 2048
-      const currentBinCount = analyser ? analyser.frequencyBinCount : activeFftSize / 2
+    const render = () => {
+      const activeFftSize = analyser?.fftSize ?? 2048
+      const currentBinCount = analyser?.frequencyBinCount ?? activeFftSize / 2
 
       if (fftData.length !== currentBinCount) {
-        binCount = currentBinCount
-        fftData = new Uint8Array(currentBinCount)
+        fftData = new Float32Array(currentBinCount)
         peakHoldData = new Float32Array(currentBinCount)
         peakVelocities = new Float32Array(currentBinCount)
-        averageAccumulator = new Float32Array(currentBinCount)
+        averagePower = new Float32Array(currentBinCount)
+        averageCount = 0
+      }
+
+      if (analyser && isListening) {
+        analyser.getFloatFrequencyData(fftData)
+      } else if (!analyser) {
+        fftData.fill(MIN_DECIBEL)
       }
 
       const dpr = window.devicePixelRatio || 1
       const width = canvas.width
       const height = canvas.height
+      const minHz = rangeFocusRef.current === 'bass' ? 20 : rangeFocusRef.current === 'mid' ? 300 : rangeFocusRef.current === 'treble' ? 3000 : 20
+      const maxHz = Math.min(
+        rangeFocusRef.current === 'bass'
+          ? 500
+          : rangeFocusRef.current === 'mid'
+            ? 4000
+            : rangeFocusRef.current === 'treble'
+              ? 20000
+              : 20000,
+        sampleRate / 2
+      )
+      const scale: FrequencyScale = scaleTypeRef.current === 'linear' ? 'linear' : 'log'
 
-      // 1. Clear background
       ctx.fillStyle = '#070709'
       ctx.fillRect(0, 0, width, height)
 
-      if (analyser && isListening) {
-        analyser.getByteFrequencyData(fftData)
-      } else {
-        fftData.fill(0)
-      }
-
-      // Update running average
-      if (showAverageRef.current && isListening) {
-        avgCount = Math.min(100, avgCount + 1)
-        for (let i = 0; i < binCount; i++) {
-          averageAccumulator[i] += (fftData[i] - averageAccumulator[i]) / Math.min(avgCount, 25)
-        }
-      }
-
-      // Determine frequency bounds based on focus range
-      let minFreqHz = 20
-      let maxFreqHz = Math.min(22050, sampleRate / 2)
-
-      if (rangeFocusRef.current === 'bass') {
-        minFreqHz = 20
-        maxFreqHz = 500
-      } else if (rangeFocusRef.current === 'mid') {
-        minFreqHz = 300
-        maxFreqHz = 4000
-      } else if (rangeFocusRef.current === 'treble') {
-        minFreqHz = 3000
-        maxFreqHz = 20000
-      }
-
-      const minBin = Math.max(1, Math.floor((minFreqHz * activeFftSize) / sampleRate))
-      const maxBin = Math.min(binCount - 1, Math.floor((maxFreqHz * activeFftSize) / sampleRate))
-
-      // Helper to map frequency to X coordinate
-      function freqToX(freq: number): number {
-        if (scaleTypeRef.current === 'linear') {
-          return ((freq - minFreqHz) / (maxFreqHz - minFreqHz)) * width
-        } else {
-          // Logarithmic mapping: x = log(f / fMin) / log(fMax / fMin)
-          const norm = Math.log(freq / minFreqHz) / Math.log(maxFreqHz / minFreqHz)
-          return Math.max(0, Math.min(width, norm * width))
-        }
-      }
-
-      // 2. Draw Acoustic Region Shading (Sub-bass, Bass, Mid, Treble)
+      // Acoustic regions.
       const regions = [
-        { name: 'SUB-BASS', min: 20, max: 60, color: 'rgba(212, 175, 55, 0.03)' },
-        { name: 'BASS', min: 60, max: 250, color: 'rgba(212, 175, 55, 0.05)' },
-        { name: 'LOW-MID', min: 250, max: 500, color: 'rgba(212, 175, 55, 0.03)' },
-        { name: 'MIDRANGE', min: 500, max: 2000, color: 'rgba(212, 175, 55, 0.05)' },
-        { name: 'HIGH-MID', min: 2000, max: 4000, color: 'rgba(212, 175, 55, 0.03)' },
-        { name: 'TREBLE', min: 4000, max: 20000, color: 'rgba(212, 175, 55, 0.05)' },
+        { name: 'SUB-BASS', min: 20, max: 60 },
+        { name: 'BASS', min: 60, max: 250 },
+        { name: 'LOW-MID', min: 250, max: 500 },
+        { name: 'MIDRANGE', min: 500, max: 2000 },
+        { name: 'HIGH-MID', min: 2000, max: 4000 },
+        { name: 'TREBLE', min: 4000, max: 20000 },
       ]
 
-      regions.forEach((reg) => {
-        if (reg.max > minFreqHz && reg.min < maxFreqHz) {
-          const x1 = Math.max(0, freqToX(Math.max(reg.min, minFreqHz)))
-          const x2 = Math.min(width, freqToX(Math.min(reg.max, maxFreqHz)))
-          if (x2 > x1) {
-            ctx.fillStyle = reg.color
-            ctx.fillRect(x1, 0, x2 - x1, height)
+      regions.forEach((region, index) => {
+        if (region.max <= minHz || region.min >= maxHz) return
+        const x1 = Math.max(0, frequencyToX(Math.max(region.min, minHz), width, minHz, maxHz, scale))
+        const x2 = Math.min(width, frequencyToX(Math.min(region.max, maxHz), width, minHz, maxHz, scale))
+        if (x2 <= x1) return
 
-            // Region label at top
-            ctx.fillStyle = 'rgba(212, 175, 55, 0.25)'
-            ctx.font = `${8 * dpr}px Bahnschrift, system-ui`
-            ctx.fillText(reg.name, x1 + 4 * dpr, 14 * dpr)
-          }
+        ctx.fillStyle = index % 2 === 0 ? 'rgba(212, 175, 55, 0.035)' : 'rgba(212, 175, 55, 0.055)'
+        ctx.fillRect(x1, 0, x2 - x1, height)
+
+        if (x2 - x1 > 54 * dpr) {
+          ctx.fillStyle = 'rgba(212, 175, 55, 0.25)'
+          ctx.font = `${8 * dpr}px Bahnschrift, system-ui`
+          ctx.fillText(region.name, x1 + 4 * dpr, 14 * dpr)
         }
       })
 
-      // 3. Draw Frequency Grid Lines & Scale Markings
-      const gridFrequencies = [
-        30, 60, 100, 200, 500, 1000, 2000, 5000, 10000, 16000,
-      ]
-
+      // Frequency grid and labels.
+      const ticks = getFrequencyTicks(minHz, maxHz, scale)
       ctx.strokeStyle = 'rgba(212, 175, 55, 0.1)'
       ctx.lineWidth = 1 * dpr
       ctx.fillStyle = 'rgba(212, 175, 55, 0.5)'
       ctx.font = `${9 * dpr}px Consolas, monospace`
 
-      gridFrequencies.forEach((f) => {
-        if (f >= minFreqHz && f <= maxFreqHz) {
-          const x = freqToX(f)
-          ctx.beginPath()
-          ctx.moveTo(x, 0)
-          ctx.lineTo(x, height)
-          ctx.stroke()
-
-          const label = f >= 1000 ? `${f / 1000}k` : `${f}`
-          ctx.fillText(label, x + 3 * dpr, height - 6 * dpr)
+      for (const tick of ticks) {
+        const x = frequencyToX(tick.frequencyHz, width, minHz, maxHz, scale)
+        ctx.beginPath()
+        ctx.moveTo(x, 0)
+        ctx.lineTo(x, height)
+        ctx.stroke()
+        if (tick.major || width > 700 * dpr) {
+          ctx.fillText(formatFrequency(tick.frequencyHz), x + 3 * dpr, height - 6 * dpr)
         }
-      })
+      }
 
-      // 4. Draw dBFS Horizontal Grid Lines
-      const dbMarks = [-12, -24, -36, -48, -60]
-      dbMarks.forEach((db) => {
-        const normDb = (db + 80) / 80 // -80 to 0 dBFS mapping
-        const y = height - normDb * height
+      // Decibel grid using the same -100..0 dBFS scale as the plotted data.
+      ctx.font = `${9 * dpr}px Consolas, monospace`
+      for (const decibels of DB_TICKS) {
+        const y = decibelToY(decibels, height, MIN_DECIBEL, MAX_DECIBEL)
         ctx.strokeStyle = 'rgba(212, 175, 55, 0.08)'
         ctx.beginPath()
         ctx.moveTo(0, y)
@@ -209,142 +228,152 @@ export default function SpectrumAnalyzer({
         ctx.stroke()
 
         ctx.fillStyle = 'rgba(212, 175, 55, 0.35)'
-        ctx.fillText(`${db}dB`, 4 * dpr, y - 2 * dpr)
-      })
+        ctx.fillText(`${decibels} dB`, 4 * dpr, y - 2 * dpr)
+      }
 
-      // 5. Draw Snapshot Ghost Reference Curve if captured
-      if (referenceSnapshotRef.current) {
-        const snap = referenceSnapshotRef.current
+      // Average trace (energy average, not arithmetic dB average).
+      if (showAverageRef.current && isListening) {
+        averageCount = Math.min(100, averageCount + 1)
+        for (let bin = 0; bin < fftData.length; bin++) {
+          const power = 10 ** (clamp(fftData[bin], MIN_DECIBEL, MAX_DECIBEL) / 10)
+          averagePower[bin] += (power - averagePower[bin]) / Math.min(averageCount, 25)
+        }
+
         ctx.beginPath()
-        ctx.strokeStyle = 'rgba(120, 170, 255, 0.6)'
+        ctx.strokeStyle = 'rgba(255, 200, 100, 0.5)'
+        ctx.lineWidth = 1.5 * dpr
+        let started = false
+        for (let bin = 1; bin < fftData.length; bin++) {
+          const frequency = (bin * sampleRate) / activeFftSize
+          if (frequency < minHz || frequency > maxHz) continue
+          const decibels = 10 * Math.log10(Math.max(1e-10, averagePower[bin]))
+          const x = frequencyToX(frequency, width, minHz, maxHz, scale)
+          const y = decibelToY(decibels, height, MIN_DECIBEL, MAX_DECIBEL)
+          if (!started) {
+            ctx.moveTo(x, y)
+            started = true
+          } else {
+            ctx.lineTo(x, y)
+          }
+        }
+        ctx.stroke()
+      }
+
+      // Reference snapshot is stored in dBFS and mapped by physical frequency.
+      const snapshot = referenceSnapshotRef.current
+      if (snapshot) {
+        ctx.beginPath()
+        ctx.strokeStyle = 'rgba(120, 170, 255, 0.65)'
         ctx.setLineDash([3 * dpr, 3 * dpr])
         ctx.lineWidth = 1.5 * dpr
+        let started = false
 
-        for (let b = minBin; b <= maxBin; b++) {
-          const freq = (b * sampleRate) / activeFftSize
-          const x = freqToX(freq)
-          const mag = snap[b] / 255
-          const y = height - mag * height * 0.9
-
-          if (b === minBin) ctx.moveTo(x, y)
-          else ctx.lineTo(x, y)
+        for (let bin = 1; bin < snapshot.data.length; bin++) {
+          const frequency = (bin * snapshot.sampleRate) / snapshot.fftSize
+          if (frequency < minHz || frequency > maxHz) continue
+          const x = frequencyToX(frequency, width, minHz, maxHz, scale)
+          const y = decibelToY(snapshot.data[bin], height, MIN_DECIBEL, MAX_DECIBEL)
+          if (!started) {
+            ctx.moveTo(x, y)
+            started = true
+          } else {
+            ctx.lineTo(x, y)
+          }
         }
         ctx.stroke()
-        ctx.setLineDash([]) // Reset dash
+        ctx.setLineDash([])
       }
 
-      // 6. Draw Running Average Spectrum Curve if enabled
-      if (showAverageRef.current && isListening) {
-        ctx.beginPath()
-        ctx.strokeStyle = 'rgba(255, 200, 100, 0.45)'
-        ctx.lineWidth = 1.5 * dpr
+      // Live spectrum bars with peak caps.
+      const gradient = ctx.createLinearGradient(0, height, 0, 0)
+      gradient.addColorStop(0, '#2d1e03')
+      gradient.addColorStop(0.3, '#735211')
+      gradient.addColorStop(0.7, '#D4AF37')
+      gradient.addColorStop(1, '#FFF5C2')
 
-        for (let b = minBin; b <= maxBin; b++) {
-          const freq = (b * sampleRate) / activeFftSize
-          const x = freqToX(freq)
-          const mag = averageAccumulator[b] / 255
-          const y = height - mag * height * 0.9
-
-          if (b === minBin) ctx.moveTo(x, y)
-          else ctx.lineTo(x, y)
-        }
-        ctx.stroke()
-      }
-
-      // 7. Draw Live Spectrum Bars with Gold Gradient & Floating Peak Caps
-      const grad = ctx.createLinearGradient(0, height, 0, 0)
-      grad.addColorStop(0, '#2d1e03')
-      grad.addColorStop(0.3, '#735211')
-      grad.addColorStop(0.7, '#D4AF37')
-      grad.addColorStop(1, '#FFF5C2')
-
-      ctx.fillStyle = grad
+      ctx.fillStyle = gradient
       ctx.shadowColor = 'rgba(212, 175, 55, 0.3)'
       ctx.shadowBlur = 6 * dpr
 
-      const barStep = Math.max(1, Math.floor((maxBin - minBin) / (width / (4 * dpr))))
+      const targetBars = Math.max(24, Math.floor(width / (4 * dpr)))
+      const barStep = Math.max(1, Math.floor(fftData.length / targetBars))
 
-      for (let b = minBin; b <= maxBin; b += barStep) {
-        const freq = (b * sampleRate) / activeFftSize
-        const nextFreq = ((b + barStep) * sampleRate) / activeFftSize
-        const x = freqToX(freq)
-        const nextX = freqToX(nextFreq)
-        const barW = Math.max(2 * dpr, nextX - x - 1 * dpr)
+      for (let bin = 1; bin < fftData.length; bin += barStep) {
+        const frequency = (bin * sampleRate) / activeFftSize
+        if (frequency < minHz || frequency > maxHz) continue
+        const nextFrequency = ((bin + barStep) * sampleRate) / activeFftSize
+        const x = frequencyToX(frequency, width, minHz, maxHz, scale)
+        const nextX = frequencyToX(nextFrequency, width, minHz, maxHz, scale)
+        const barWidth = Math.max(2 * dpr, nextX - x - 1 * dpr)
 
-        let sumEnergy = 0
-        let c = 0
-        for (let k = b; k < b + barStep && k < binCount; k++) {
-          sumEnergy += fftData[k]
-          c++
+        let sumPower = 0
+        let count = 0
+        for (let index = bin; index < bin + barStep && index < fftData.length; index++) {
+          sumPower += 10 ** (clamp(fftData[index], MIN_DECIBEL, MAX_DECIBEL) / 10)
+          count++
         }
-        const energy = c > 0 ? sumEnergy / c : 0
-        const barH = (energy / 255) * height * 0.9
-        const y = height - barH
+        const meanPower = count > 0 ? sumPower / count : 0
+        const decibels = meanPower > 0 ? 10 * Math.log10(meanPower) : MIN_DECIBEL
+        const y = decibelToY(decibels, height, MIN_DECIBEL, MAX_DECIBEL)
+        const barHeight = height - y
 
-        // Draw bar
-        ctx.fillRect(x, y, barW, barH)
+        ctx.fillRect(x, y, barWidth, barHeight)
 
-        // Physics Peak Hold
-        if (barH >= peakHoldData[b]) {
-          peakHoldData[b] = barH
-          peakVelocities[b] = 0
+        if (barHeight >= peakHoldData[bin]) {
+          peakHoldData[bin] = barHeight
+          peakVelocities[bin] = 0
         } else {
-          peakVelocities[b] += 0.3 * dpr // Gravity
-          peakHoldData[b] = Math.max(0, peakHoldData[b] - peakVelocities[b])
+          peakVelocities[bin] += 0.3 * dpr
+          peakHoldData[bin] = Math.max(0, peakHoldData[bin] - peakVelocities[bin])
         }
 
-        // Draw Peak Cap Line
-        const capY = height - peakHoldData[b] - 1 * dpr
+        const capY = height - peakHoldData[bin] - 1 * dpr
         if (capY < height - 4 * dpr) {
           ctx.fillStyle = '#FFFFFF'
-          ctx.fillRect(x, capY, barW, 2 * dpr)
-          ctx.fillStyle = grad // Restore gradient
+          ctx.fillRect(x, capY, barWidth, 2 * dpr)
+          ctx.fillStyle = gradient
         }
       }
       ctx.shadowBlur = 0
 
-      // 8. Draw Top Peak Tags
-      const topPeaks = metricsRef.current.topPeaks
-      if (topPeaks.length > 0 && isListening) {
+      // Dominant peak tags.
+      if (isListening) {
         ctx.font = `${8 * dpr}px Consolas, monospace`
-        topPeaks.forEach((pk) => {
-          if (pk.frequencyHz >= minFreqHz && pk.frequencyHz <= maxFreqHz) {
-            const x = freqToX(pk.frequencyHz)
-            const y = height - ((pk.magnitudeDb + 80) / 80) * height * 0.9
+        for (const peak of metricsRef.current.topPeaks) {
+          if (peak.frequencyHz < minHz || peak.frequencyHz > maxHz) continue
+          const x = frequencyToX(peak.frequencyHz, width, minHz, maxHz, scale)
+          const y = decibelToY(peak.magnitudeDb, height, MIN_DECIBEL, MAX_DECIBEL)
 
-            ctx.fillStyle = '#FFF5C2'
-            ctx.beginPath()
-            ctx.arc(x, y, 3 * dpr, 0, Math.PI * 2)
-            ctx.fill()
+          ctx.fillStyle = '#FFF5C2'
+          ctx.beginPath()
+          ctx.arc(x, y, 3 * dpr, 0, Math.PI * 2)
+          ctx.fill()
 
-            // Tag label
-            ctx.fillStyle = 'rgba(7, 7, 9, 0.85)'
-            ctx.fillRect(x - 24 * dpr, y - 18 * dpr, 48 * dpr, 14 * dpr)
-            ctx.strokeStyle = '#D4AF37'
-            ctx.strokeRect(x - 24 * dpr, y - 18 * dpr, 48 * dpr, 14 * dpr)
-
-            ctx.fillStyle = '#D4AF37'
-            ctx.fillText(`${Math.round(pk.frequencyHz)}Hz`, x - 20 * dpr, y - 8 * dpr)
-          }
-        })
+          const label = `${Math.round(peak.frequencyHz)} Hz`
+          ctx.fillStyle = 'rgba(7, 7, 9, 0.85)'
+          ctx.fillRect(x - 27 * dpr, y - 18 * dpr, 54 * dpr, 14 * dpr)
+          ctx.strokeStyle = '#D4AF37'
+          ctx.strokeRect(x - 27 * dpr, y - 18 * dpr, 54 * dpr, 14 * dpr)
+          ctx.fillStyle = '#D4AF37'
+          ctx.fillText(label, x - 24 * dpr, y - 8 * dpr)
+        }
       }
 
       animationId = requestAnimationFrame(render)
     }
 
-    function handleResize() {
-      if (!canvas) return
+    const handleResize = () => {
       const rect = canvas.getBoundingClientRect()
       const dpr = window.devicePixelRatio || 1
-      canvas.width = Math.floor(rect.width * dpr)
-      canvas.height = Math.floor(rect.height * dpr)
+      canvas.width = Math.max(1, Math.floor(rect.width * dpr))
+      canvas.height = Math.max(1, Math.floor(rect.height * dpr))
     }
 
     handleResize()
     const resizeObserver = new ResizeObserver(handleResize)
     resizeObserver.observe(canvas)
 
-    render()
+    animationId = requestAnimationFrame(render)
 
     return () => {
       cancelAnimationFrame(animationId)
@@ -352,36 +381,23 @@ export default function SpectrumAnalyzer({
     }
   }, [analyser, isListening, sampleRate])
 
-  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const handleMouseMove = (event: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current
-    if (!canvas || !analyser) return
+    if (!canvas) return
     const rect = canvas.getBoundingClientRect()
-    const mouseX = e.clientX - rect.left
-    const mouseY = e.clientY - rect.top
+    const mouseX = event.clientX - rect.left
+    const mouseY = event.clientY - rect.top
+    const bounds = getFrequencyBounds(rangeFocus, sampleRate)
 
-    let minFreqHz = 20
-    let maxFreqHz = Math.min(22050, sampleRate / 2)
-    if (rangeFocus === 'bass') {
-      minFreqHz = 20
-      maxFreqHz = 500
-    } else if (rangeFocus === 'mid') {
-      minFreqHz = 300
-      maxFreqHz = 4000
-    } else if (rangeFocus === 'treble') {
-      minFreqHz = 3000
-      maxFreqHz = 20000
-    }
-
-    const normX = Math.max(0, Math.min(1, mouseX / rect.width))
-    let freqHz: number
-    if (scaleType === 'linear') {
-      freqHz = minFreqHz + normX * (maxFreqHz - minFreqHz)
-    } else {
-      freqHz = minFreqHz * Math.pow(maxFreqHz / minFreqHz, normX)
-    }
-
-    const normY = Math.max(0, Math.min(1, 1 - mouseY / rect.height))
-    const dbfs = linearToDBFS(normY)
+    const normalizedX = Math.max(0, Math.min(1, mouseX / Math.max(1, rect.width)))
+    const freqHz = xToFrequency(
+      normalizedX * rect.width,
+      Math.max(1, rect.width),
+      bounds.minHz,
+      bounds.maxHz,
+      frequencyScale
+    )
+    const dbfs = yToDecibel(mouseY, Math.max(1, rect.height), MIN_DECIBEL, MAX_DECIBEL)
     const { noteName, centsOffset } = frequencyToNote(freqHz)
     const centsSign = centsOffset >= 0 ? `+${centsOffset}` : `${centsOffset}`
 
@@ -394,26 +410,23 @@ export default function SpectrumAnalyzer({
     })
   }
 
-  const handleMouseLeave = () => {
-    setHoverData(null)
-  }
+  const currentStatus = statusText(status)
 
   return (
     <div className="analyzer-panel spectrum-panel">
-      {/* Panel Toolbar */}
-      <div className="panel-toolbar">
+      <div className="panel-toolbar spectrum-toolbar">
         <div className="panel-title">
-          <Icon name="spectrum" className="panel-icon" /> FFT SPECTRUM ANALYZER
+          <Icon name="spectrum" className="panel-icon" /> FFT SPECTRUM
         </div>
 
-        <div className="panel-actions">
-          {/* Frequency Scale Toggle */}
+        <div className="panel-actions spectrum-actions">
           <div className="button-group">
             <span className="toolbar-label">SCALE:</span>
             <button
               className={`mini-btn ${scaleType === 'logarithmic' ? 'active' : ''}`}
               onClick={() => setScaleType('logarithmic')}
               title="Perceptual logarithmic scale (octave-spaced)"
+              aria-pressed={scaleType === 'logarithmic'}
             >
               LOG
             </button>
@@ -421,40 +434,40 @@ export default function SpectrumAnalyzer({
               className={`mini-btn ${scaleType === 'linear' ? 'active' : ''}`}
               onClick={() => setScaleType('linear')}
               title="Linear frequency distribution"
+              aria-pressed={scaleType === 'linear'}
             >
               LIN
             </button>
           </div>
 
-          {/* Range Focus Focus */}
           <div className="button-group">
             <span className="toolbar-label">FOCUS:</span>
-            {(['full', 'bass', 'mid', 'treble'] as const).map((r) => (
+            {(['full', 'bass', 'mid', 'treble'] as const).map((range) => (
               <button
-                key={r}
-                className={`mini-btn ${rangeFocus === r ? 'active' : ''}`}
-                onClick={() => setRangeFocus(r)}
-                title={`Focus spectrum on ${r.toUpperCase()} range`}
+                key={range}
+                className={`mini-btn ${rangeFocus === range ? 'active' : ''}`}
+                onClick={() => setRangeFocus(range)}
+                title={`Focus spectrum on ${range.toUpperCase()} range`}
+                aria-pressed={rangeFocus === range}
               >
-                {r.toUpperCase()}
+                {range.toUpperCase()}
               </button>
             ))}
           </div>
 
-          {/* Average Overlay Toggle */}
           <button
             className={`mini-btn action-btn ${showAverage ? 'active' : ''}`}
             onClick={() => setShowAverage(!showAverage)}
-            title="Display running average spectrum ghost curve"
+            title="Display running energy-average spectrum trace"
+            aria-pressed={showAverage}
           >
             AVG TRACE
           </button>
 
-          {/* Reference Snapshot Compare */}
           {referenceSnapshot ? (
             <button
               className="mini-btn action-btn frozen"
-              onClick={clearSnapshot}
+              onClick={() => setReferenceSnapshot(null)}
               title="Clear captured reference spectrum snapshot"
             >
               CLEAR SNAPSHOT
@@ -464,6 +477,7 @@ export default function SpectrumAnalyzer({
               className="mini-btn action-btn"
               onClick={captureSnapshot}
               title="Capture current spectrum as reference ghost snapshot"
+              disabled={!analyser || !isListening}
             >
               <Icon name="snapshot" className="btn-icon" />
               SNAPSHOT
@@ -472,36 +486,45 @@ export default function SpectrumAnalyzer({
         </div>
       </div>
 
-      {/* Main Canvas Viewport */}
       <div className="canvas-container">
         <canvas
           ref={canvasRef}
           className="spectrum-canvas"
           onMouseMove={handleMouseMove}
-          onMouseLeave={handleMouseLeave}
+          onMouseLeave={() => setHoverData(null)}
+          role="img"
+          aria-label={`FFT spectrum, ${currentStatus.toLowerCase()}, dominant ${metrics.dominant ? `${metrics.dominant.frequencyHz} hertz` : 'none'}, spectral centroid ${metrics.spectralCentroidHz} hertz`}
         />
 
-        {/* Prominent Dominant Frequency HUD */}
         <div className="canvas-hud-overlay top-left">
           <span className="hud-metric">
             DOMINANT:{' '}
             <strong className="text-gold audio-readout">
               {metrics.dominant
                 ? `${metrics.dominant.frequencyHz} Hz • ${metrics.dominant.noteName} (${metrics.dominant.magnitudeDb.toFixed(1)} dBFS)`
-                : 'Searching...'}
+                : isListening
+                  ? 'No stable peak'
+                  : currentStatus}
             </strong>
           </span>
           <span className="hud-metric">
             CENTROID: <strong className="audio-readout">{metrics.spectralCentroidHz} Hz</strong>
           </span>
-          {metrics.stableHumHz && (
+          {metrics.stableHumHz && isListening && (
             <span className="hud-badge text-amber">
-              <Icon name="bolt" className="inline-icon" /> HUM DETECTED: {metrics.stableHumHz} Hz
+              <Icon name="bolt" className="inline-icon" /> POSSIBLE HUM: {metrics.stableHumHz} Hz
+            </span>
+          )}
+          {status !== 'active' && (
+            <span className={`hud-badge status-${status}`}>{currentStatus}</span>
+          )}
+          {referenceSnapshot && (
+            <span className="hud-badge text-blue">
+              SNAPSHOT {new Date(referenceSnapshot.capturedAt).toLocaleTimeString()}
             </span>
           )}
         </div>
 
-        {/* Hover Crosshair Tooltip */}
         {hoverData && (
           <div
             className="canvas-tooltip"
@@ -510,22 +533,23 @@ export default function SpectrumAnalyzer({
               top: Math.max(10, hoverData.y - 50),
             }}
           >
-            <div>FREQ: <strong className="audio-readout">{hoverData.freqHz} Hz</strong></div>
-            <div>LEVEL: <span className="audio-readout">{hoverData.dbfs} dBFS</span></div>
-            <div>NOTE: <span className="text-gold">{hoverData.note}</span></div>
+            <div>
+              FREQ: <strong className="audio-readout">{hoverData.freqHz} Hz</strong>
+            </div>
+            <div>
+              LEVEL: <span className="audio-readout">{hoverData.dbfs} dBFS</span>
+            </div>
+            <div>
+              NOTE: <span className="text-gold">{hoverData.note}</span>
+            </div>
           </div>
         )}
       </div>
 
-      {/* Axis Scale Markings */}
-      <div className="panel-axis-footer">
-        <span>20 Hz</span>
-        <span>100 Hz</span>
-        <span>500 Hz</span>
-        <span>1 kHz</span>
-        <span>5 kHz</span>
-        <span>10 kHz</span>
-        <span>20 kHz</span>
+      <div className="panel-axis-footer" aria-hidden="true">
+        {axisTicks.map((tick) => (
+          <span key={tick.frequencyHz}>{formatFrequency(tick.frequencyHz)} Hz</span>
+        ))}
       </div>
     </div>
   )

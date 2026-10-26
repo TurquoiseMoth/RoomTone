@@ -59,6 +59,7 @@ export interface AcousticMetrics {
   spectralBandwidthHz: number
   lowHighRatio: number // Ratio of bass (<500Hz) to treble (>2kHz) energy
   stableHumHz: number | null // E.g., 50Hz, 60Hz or 120Hz mains/fan hum
+  profileDrift: number // 0..100 mean difference from the selected baseline profile
   isClipping: boolean
   signalHealth: SignalHealth
 }
@@ -67,12 +68,14 @@ export type SoundEventType =
   | 'transient' // Claps, taps, clicks, sudden impacts
   | 'sustained' // Fans, drones, continuous hums
   | 'periodic' // Engine idles, rhythmic pulses
-  | 'speech-like' // Vocal formant harmonics
+  | 'speech-like' // Vocal formant harmonics (heuristic)
+  | 'ambient-change' // Deviation from a stored room baseline
   | 'manual' // User-marked annotation
 
 export interface SoundEvent {
   id: string
-  timestamp: number // Milliseconds from session start or epoch
+  timestamp: number // Epoch milliseconds
+  timeOffsetSec?: number // Seconds from capture start when observed during a session
   timestampFormatted: string
   type: SoundEventType
   label: string
@@ -89,7 +92,9 @@ export interface RoomBaseline {
   ambientRmsDbfs: number
   noiseFloorDbfs: number
   spectralCentroidHz: number
-  spectralProfile: number[] // Normalized frequency snapshot
+  spectralProfile: number[] // Byte-scaled profile snapshot (0..255)
+  sampleRate?: number
+  fftSize?: number
 }
 
 export interface SessionTimelinePoint {
@@ -97,28 +102,44 @@ export interface SessionTimelinePoint {
   rmsDbfs: number
   peakDbfs: number
   dominantHz: number
+  spectralCentroidHz?: number
+  noiseFloorDbfs?: number
+}
+
+export interface SessionSummary {
+  minDbfs: number
+  maxDbfs: number
+  peakDbfs: number
+  avgDbfs: number
+  leqDbfs: number
+  noiseFloorDbfs: number
+  dominantHz: number
+  spectralCentroidHz: number
+  spectralFlatness: number
+  sampleCount: number
 }
 
 export interface SavedSession {
   id: string
   name: string
-  createdAt: number
+  createdAt: number // Epoch milliseconds when capture started
+  endedAt?: number // Epoch milliseconds when capture stopped (missing on legacy records)
   durationSeconds: number
   deviceLabel: string
   sampleRate: number
   fftSize: number
-  metricsSummary: {
-    minDbfs: number
-    maxDbfs: number
-    avgDbfs: number
-    noiseFloorDbfs: number
-    dominantHz: number
-    spectralCentroidHz: number
-  }
+  metricsSummary: SessionSummary
   timeline: SessionTimelinePoint[]
   events: SoundEvent[]
   hasAudioRecording: boolean
+  audioMimeType?: string
   audioBlob?: Blob
+}
+
+export interface SessionSaveNotice {
+  kind: 'success' | 'warning' | 'error'
+  message: string
+  canRetry?: boolean
 }
 
 export type ViewMode =

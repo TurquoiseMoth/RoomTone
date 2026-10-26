@@ -1,23 +1,51 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
+import type { AudioConnectionStatus } from '../types/audio'
+import {
+  MAX_FREQUENCY_HZ,
+  MIN_FREQUENCY_HZ,
+  frequencyToNormalizedY,
+  formatFrequency,
+  getFrequencyTicks,
+  normalizedYToFrequency,
+  type FrequencyScale,
+} from '../lib/scales'
 import Icon from './Icon'
 
 interface SpectrogramProps {
   analyser: AnalyserNode | null
   isListening: boolean
+  status?: AudioConnectionStatus
   sampleRate: number
+}
+
+function statusText(status: AudioConnectionStatus, isFrozen: boolean): string {
+  if (isFrozen) return 'FROZEN'
+  switch (status) {
+    case 'active':
+      return 'ROLLING'
+    case 'paused':
+      return 'PAUSED'
+    case 'requesting':
+    case 'connecting':
+      return 'CONNECTING'
+    case 'error':
+      return 'ERROR'
+    default:
+      return 'OFFLINE'
+  }
 }
 
 export default function Spectrogram({
   analyser,
   isListening,
+  status = 'disconnected',
   sampleRate,
 }: SpectrogramProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const [isFrozen, setIsFrozen] = useState(false)
   const [historySec, setHistorySec] = useState<30 | 60 | 120>(30)
-  const [frequencyScale, setFrequencyScale] = useState<'log' | 'linear'>('log')
+  const [frequencyScale, setFrequencyScale] = useState<FrequencyScale>('log')
 
-  // Secondary off-screen canvas for rolling history buffer
   const offscreenCanvasRef = useRef<HTMLCanvasElement | null>(null)
   const isFrozenRef = useRef(isFrozen)
   const historySecRef = useRef(historySec)
@@ -35,73 +63,69 @@ export default function Spectrogram({
     frequencyScaleRef.current = frequencyScale
   }, [frequencyScale])
 
-  // Clear spectrogram memory
-  const handleClear = useCallback(() => {
-    const off = offscreenCanvasRef.current
-    if (off) {
-      const offCtx = off.getContext('2d')
-      if (offCtx) {
-        offCtx.fillStyle = '#070709'
-        offCtx.fillRect(0, 0, off.width, off.height)
+  const clearLayers = useCallback(() => {
+    const offscreen = offscreenCanvasRef.current
+    if (offscreen) {
+      const offscreenContext = offscreen.getContext('2d')
+      if (offscreenContext) {
+        offscreenContext.fillStyle = '#070709'
+        offscreenContext.fillRect(0, 0, offscreen.width, offscreen.height)
       }
     }
     const canvas = canvasRef.current
     if (canvas) {
-      const ctx = canvas.getContext('2d')
-      if (ctx) {
-        ctx.fillStyle = '#070709'
-        ctx.fillRect(0, 0, canvas.width, canvas.height)
+      const context = canvas.getContext('2d')
+      if (context) {
+        context.fillStyle = '#070709'
+        context.fillRect(0, 0, canvas.width, canvas.height)
       }
     }
   }, [])
 
+  // A different displayed history duration starts a fresh, accurately labelled window.
+  useEffect(() => {
+    clearLayers()
+  }, [historySec, clearLayers])
+
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
+    const context = canvas.getContext('2d')
+    if (!context) return
 
-    // Create offscreen canvas for zero-flicker scrolling
     if (!offscreenCanvasRef.current) {
       offscreenCanvasRef.current = document.createElement('canvas')
     }
     const offscreen = offscreenCanvasRef.current
-    const offCtx = offscreen.getContext('2d')
-    if (!offCtx) return
+    const offscreenContext = offscreen.getContext('2d')
+    if (!offscreenContext) return
 
-    let animationId: number
-    let binCount = analyser ? analyser.frequencyBinCount : 1024
-    let fftData = new Uint8Array(binCount)
+    let animationId = 0
+    let fftData = new Float32Array(analyser?.frequencyBinCount ?? 1024)
+    let lastColumnAt = 0
+    const columnIntervalMs = 100
+    const columnsPerSecond = 1000 / columnIntervalMs
 
-    /**
-     * Maps normalized energy (0 to 255) to scientific amber thermal palette RGB
-     */
-    function energyToColor(energy: number): string {
-      const norm = energy / 255
+    const energyToColor = (decibels: number): string => {
+      const norm = Math.max(0, Math.min(1, (decibels + 100) / 100))
       if (norm < 0.05) return '#070709'
       if (norm < 0.25) {
-        // Deep warm brown
         const t = (norm - 0.05) / 0.2
         return `rgb(${Math.floor(25 + t * 45)}, ${Math.floor(15 + t * 25)}, ${Math.floor(5 + t * 10)})`
       }
       if (norm < 0.6) {
-        // Bronze to amber
         const t = (norm - 0.25) / 0.35
         return `rgb(${Math.floor(70 + t * 140)}, ${Math.floor(40 + t * 110)}, ${Math.floor(15 + t * 20)})`
       }
       if (norm < 0.88) {
-        // Gold
         const t = (norm - 0.6) / 0.28
         return `rgb(${Math.floor(210 + t * 40)}, ${Math.floor(150 + t * 80)}, ${Math.floor(35 + t * 65)})`
       }
-      // Bright glowing white-hot tip
       const t = (norm - 0.88) / 0.12
       return `rgb(255, ${Math.floor(230 + t * 25)}, ${Math.floor(100 + t * 155)})`
     }
 
-    function render() {
-      if (!canvas || !ctx || !offscreen || !offCtx) return
-
+    const render = (timestamp: number) => {
       const dpr = window.devicePixelRatio || 1
       const width = canvas.width
       const height = canvas.height
@@ -109,95 +133,114 @@ export default function Spectrogram({
       if (offscreen.width !== width || offscreen.height !== height) {
         offscreen.width = width
         offscreen.height = height
-        offCtx.fillStyle = '#070709'
-        offCtx.fillRect(0, 0, width, height)
+        offscreenContext.fillStyle = '#070709'
+        offscreenContext.fillRect(0, 0, width, height)
+        lastColumnAt = 0
       }
 
-      // Keep buffers in sync if the analyser FFT size changed at runtime
-      const currentBinCount = analyser ? analyser.frequencyBinCount : binCount
-      if (currentBinCount !== binCount || fftData.length !== currentBinCount) {
-        binCount = currentBinCount
-        fftData = new Uint8Array(currentBinCount)
+      const currentBinCount = analyser?.frequencyBinCount ?? fftData.length
+      if (fftData.length !== currentBinCount) {
+        fftData = new Float32Array(currentBinCount)
       }
 
-      if (!isFrozenRef.current && analyser && isListening) {
-        analyser.getByteFrequencyData(fftData)
+      if (
+        !isFrozenRef.current &&
+        analyser &&
+        isListening &&
+        timestamp - lastColumnAt >= columnIntervalMs
+      ) {
+        lastColumnAt = timestamp
+        analyser.getFloatFrequencyData(fftData)
 
-        // 1. Scroll offscreen canvas 1-2 pixels to the left
-        const scrollSpeed = Math.max(1, Math.round((width / (historySecRef.current * 60)) * dpr))
-        offCtx.drawImage(offscreen, scrollSpeed, 0, width - scrollSpeed, height, 0, 0, width - scrollSpeed, height)
+        const scrollPixels = Math.max(
+          0.35,
+          width / (historySecRef.current * columnsPerSecond)
+        )
 
-        // 2. Draw newly arriving vertical column on the rightmost edge
-        const colX = width - scrollSpeed
-        const numSlices = Math.min(height, 220)
-        const sliceH = height / numSlices
+        offscreenContext.drawImage(
+          offscreen,
+          scrollPixels,
+          0,
+          width - scrollPixels,
+          height,
+          0,
+          0,
+          width - scrollPixels,
+          height
+        )
 
-        for (let s = 0; s < numSlices; s++) {
-          const normY = s / numSlices // 0 at top (high freq) to 1 at bottom (low freq)
-          let binIndex: number
+        const columnX = width - scrollPixels
+        const numSlices = Math.min(420, Math.max(120, Math.floor(height / (2 * dpr))))
+        const sliceHeight = height / numSlices
+        const nyquist = Math.min(MAX_FREQUENCY_HZ, sampleRate / 2)
+        const scale = frequencyScaleRef.current
 
-          if (frequencyScaleRef.current === 'log') {
-            // Logarithmic mapping: inverted so high frequencies are at top, bass at bottom
-            const expNorm = Math.pow(1 - normY, 2.5)
-            binIndex = Math.floor(expNorm * (binCount * 0.85))
-          } else {
-            binIndex = Math.floor((1 - normY) * (binCount * 0.85))
-          }
-
-          binIndex = Math.max(1, Math.min(binCount - 1, binIndex))
-          const energy = fftData[binIndex]
-          offCtx.fillStyle = energyToColor(energy)
-          offCtx.fillRect(colX, s * sliceH, scrollSpeed, sliceH + 0.5)
+        for (let slice = 0; slice < numSlices; slice++) {
+          const normalizedY = (slice + 0.5) / numSlices
+          const frequency = normalizedYToFrequency(
+            normalizedY,
+            MIN_FREQUENCY_HZ,
+            nyquist,
+            scale
+          )
+          const bin = Math.max(
+            1,
+            Math.min(fftData.length - 1, Math.round((frequency * (analyser.fftSize / 2)) / (sampleRate / 2)))
+          )
+          offscreenContext.fillStyle = energyToColor(fftData[bin])
+          offscreenContext.fillRect(
+            columnX,
+            slice * sliceHeight,
+            scrollPixels + 0.5,
+            sliceHeight + 0.5
+          )
         }
       }
 
-      // 3. Blit offscreen buffer to visible canvas
-      ctx.drawImage(offscreen, 0, 0)
+      context.drawImage(offscreen, 0, 0)
 
-      // 4. Draw Frequency Guide Grid Lines
-      ctx.strokeStyle = 'rgba(212, 175, 55, 0.15)'
-      ctx.lineWidth = 1 * dpr
-      ctx.setLineDash([3 * dpr, 3 * dpr])
-      ctx.fillStyle = 'rgba(212, 175, 55, 0.5)'
-      ctx.font = `${8 * dpr}px Consolas, monospace`
+      // Frequency grid uses the same mapping as the waterfall data.
+      const nyquist = Math.min(MAX_FREQUENCY_HZ, sampleRate / 2)
+      const scale = frequencyScaleRef.current
+      const ticks = getFrequencyTicks(MIN_FREQUENCY_HZ, nyquist, scale)
+      context.strokeStyle = 'rgba(212, 175, 55, 0.15)'
+      context.lineWidth = 1 * dpr
+      context.setLineDash([3 * dpr, 3 * dpr])
+      context.fillStyle = 'rgba(212, 175, 55, 0.6)'
+      context.font = `${8 * dpr}px Consolas, monospace`
 
-      const guideFreqs = [100, 500, 1000, 4000, 10000]
-      guideFreqs.forEach((f) => {
-        let normY: number
-        if (frequencyScaleRef.current === 'log') {
-          const maxF = sampleRate / 2
-          normY = 1 - Math.log(f / 20) / Math.log(maxF / 20)
-        } else {
-          normY = 1 - f / (sampleRate / 2)
-        }
-
-        const y = Math.max(10 * dpr, Math.min(height - 10 * dpr, normY * height))
-        ctx.beginPath()
-        ctx.moveTo(0, y)
-        ctx.lineTo(width, y)
-        ctx.stroke()
-
-        const label = f >= 1000 ? `${f / 1000}kHz` : `${f}Hz`
-        ctx.fillText(label, 6 * dpr, y - 3 * dpr)
-      })
-      ctx.setLineDash([])
+      for (const tick of ticks) {
+        if (!tick.major && ticks.length > 8) continue
+        const normalizedY = frequencyToNormalizedY(
+          tick.frequencyHz,
+          MIN_FREQUENCY_HZ,
+          nyquist,
+          scale
+        )
+        const y = normalizedY * height
+        context.beginPath()
+        context.moveTo(0, y)
+        context.lineTo(width, y)
+        context.stroke()
+        context.fillText(formatFrequency(tick.frequencyHz), 6 * dpr, Math.max(10 * dpr, y - 3 * dpr))
+      }
+      context.setLineDash([])
 
       animationId = requestAnimationFrame(render)
     }
 
-    function handleResize() {
-      if (!canvas) return
+    const handleResize = () => {
       const rect = canvas.getBoundingClientRect()
       const dpr = window.devicePixelRatio || 1
-      canvas.width = Math.floor(rect.width * dpr)
-      canvas.height = Math.floor(rect.height * dpr)
+      canvas.width = Math.max(1, Math.floor(rect.width * dpr))
+      canvas.height = Math.max(1, Math.floor(rect.height * dpr))
     }
 
     handleResize()
     const resizeObserver = new ResizeObserver(handleResize)
     resizeObserver.observe(canvas)
 
-    render()
+    animationId = requestAnimationFrame(render)
 
     return () => {
       cancelAnimationFrame(animationId)
@@ -205,36 +248,44 @@ export default function Spectrogram({
     }
   }, [analyser, isListening, sampleRate])
 
+  const currentStatus = statusText(status, isFrozen)
+  const statusClass = isFrozen
+    ? 'text-amber'
+    : status === 'active'
+      ? 'text-gold'
+      : status === 'error'
+        ? 'text-red'
+        : 'text-muted'
+
   return (
     <div className="analyzer-panel spectrogram-panel">
-      {/* Panel Toolbar */}
       <div className="panel-toolbar">
         <div className="panel-title">
-          <Icon name="spectrogram" className="panel-icon" /> TIME-FREQUENCY SPECTROGRAM
+          <Icon name="spectrogram" className="panel-icon" /> SPECTROGRAM
         </div>
 
         <div className="panel-actions">
-          {/* History Duration */}
           <div className="button-group">
             <span className="toolbar-label">WINDOW:</span>
-            {([30, 60, 120] as const).map((dur) => (
+            {([30, 60, 120] as const).map((duration) => (
               <button
-                key={dur}
-                className={`mini-btn ${historySec === dur ? 'active' : ''}`}
-                onClick={() => setHistorySec(dur)}
-                title={`Keep last ${dur} seconds in view`}
+                key={duration}
+                className={`mini-btn ${historySec === duration ? 'active' : ''}`}
+                onClick={() => setHistorySec(duration)}
+                title={`Keep approximately the last ${duration} seconds in view`}
+                aria-pressed={historySec === duration}
               >
-                {dur}s
+                {duration}s
               </button>
             ))}
           </div>
 
-          {/* Scale */}
           <div className="button-group">
             <button
               className={`mini-btn ${frequencyScale === 'log' ? 'active' : ''}`}
               onClick={() => setFrequencyScale('log')}
               title="Logarithmic frequency scale"
+              aria-pressed={frequencyScale === 'log'}
             >
               LOG
             </button>
@@ -242,25 +293,26 @@ export default function Spectrogram({
               className={`mini-btn ${frequencyScale === 'linear' ? 'active' : ''}`}
               onClick={() => setFrequencyScale('linear')}
               title="Linear frequency scale"
+              aria-pressed={frequencyScale === 'linear'}
             >
               LIN
             </button>
           </div>
 
-          {/* Freeze */}
           <button
             className={`mini-btn action-btn ${isFrozen ? 'frozen' : ''}`}
-            onClick={() => setIsFrozen(!isFrozen)}
+            onClick={() => setIsFrozen((previous) => !previous)}
             title="Freeze rolling waterfall to inspect continuous patterns"
+            aria-pressed={isFrozen}
+            disabled={!analyser || !isListening}
           >
             <Icon name={isFrozen ? 'play' : 'pause'} className="btn-icon" />
             {isFrozen ? 'RESUME' : 'FREEZE'}
           </button>
 
-          {/* Clear */}
           <button
             className="mini-btn action-btn"
-            onClick={handleClear}
+            onClick={clearLayers}
             title="Clear spectrogram history waterfall"
           >
             <Icon name="trash" className="btn-icon" />
@@ -269,33 +321,34 @@ export default function Spectrogram({
         </div>
       </div>
 
-      {/* Main Canvas Viewport */}
       <div className="canvas-container">
-        <canvas ref={canvasRef} className="spectrogram-canvas" />
+        <canvas
+          ref={canvasRef}
+          className="spectrogram-canvas"
+          role="img"
+          aria-label={`Spectrogram waterfall, ${currentStatus.toLowerCase()}, approximately ${historySec} second window, ${frequencyScale} frequency scale`}
+        />
 
-        {/* Color Intensity Scale Legend */}
         <div className="spectrogram-legend">
-          <div className="legend-label">-80dB</div>
+          <div className="legend-label">-100 dBFS</div>
           <div className="legend-gradient" />
-          <div className="legend-label">0dB</div>
+          <div className="legend-label">0 dBFS</div>
         </div>
 
-        {/* Time HUD */}
         <div className="canvas-hud-overlay bottom-right">
           <span className="hud-metric">
-            HISTORY: <strong className="audio-readout">{historySec}s</strong>
+            WINDOW: <strong className="audio-readout">~{historySec}s</strong>
           </span>
           <span className="hud-metric">
-            STATUS: <strong className={isFrozen ? 'text-amber' : 'text-gold'}>{isFrozen ? 'PAUSED' : 'ROLLING'}</strong>
+            STATUS: <strong className={statusClass}>{currentStatus}</strong>
           </span>
         </div>
       </div>
 
-      {/* Timeline Footnote */}
       <div className="panel-axis-footer">
-        <span>PAST ({historySec}s ago)</span>
-        <span className="text-gold">TIME ELAPSED</span>
-        <span>NOW (LIVE)</span>
+        <span>PAST (~{historySec}s)</span>
+        <span className="text-gold">TIME</span>
+        <span>NOW</span>
       </div>
     </div>
   )

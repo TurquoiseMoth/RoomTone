@@ -11,10 +11,13 @@ interface AcousticPatternsProps {
   metrics: AcousticMetrics
   events: SoundEvent[]
   currentBaseline: RoomBaseline | null
+  baselines?: RoomBaseline[]
   isCalibratingBaseline: boolean
   isListening: boolean
   settings: AudioSettings
   onStartBaselineCalibration: (roomName?: string) => void
+  onSelectBaseline?: (id: string) => void
+  onDeleteBaseline?: (id: string) => Promise<void> | void
   onMarkEventManually: (label?: string) => void
   onClearEvents: () => void
   onUpdateSettings: (newSettings: Partial<AudioSettings>) => void
@@ -24,10 +27,13 @@ export default function AcousticPatterns({
   metrics,
   events,
   currentBaseline,
+  baselines = [],
   isCalibratingBaseline,
   isListening,
   settings,
   onStartBaselineCalibration,
+  onSelectBaseline,
+  onDeleteBaseline,
   onMarkEventManually,
   onClearEvents,
   onUpdateSettings,
@@ -47,12 +53,16 @@ export default function AcousticPatterns({
   // Tone vs Noise classification based on Spectral Flatness
   const flatnessCategory =
     metrics.spectralFlatness < 0.15
-      ? 'Pure Harmonic Tone'
+      ? 'Tone-like'
       : metrics.spectralFlatness < 0.4
-      ? 'Mixed Tonal/Noise'
-      : metrics.spectralFlatness < 0.75
-      ? 'Broadband Ambient'
-      : 'Diffuse White Noise'
+        ? 'Mixed tonal/noise-like'
+        : metrics.spectralFlatness < 0.75
+          ? 'Broadband'
+          : 'Noise-like (diffuse)'
+
+  const baselineThreshold = 6
+  const isNotableDeparture =
+    baselineRmsDelta !== null && Math.abs(baselineRmsDelta) >= baselineThreshold
 
   return (
     <div className="analyzer-panel patterns-panel">
@@ -67,8 +77,9 @@ export default function AcousticPatterns({
             type="text"
             className="gold-input"
             style={{ width: '130px', padding: '2px 6px', fontSize: '10px' }}
-            value={manualEventLabel}
-            onChange={(e) => setManualEventLabel(e.target.value)}
+              value={manualEventLabel}
+              aria-label="Manual event annotation"
+              onChange={(e) => setManualEventLabel(e.target.value)}
             placeholder="Event annotation"
           />
           <button
@@ -130,11 +141,15 @@ export default function AcousticPatterns({
               <Icon name={metrics.stableHumHz ? 'bolt' : 'check'} />
             </span>
             <div className="banner-text">
-              <strong>{metrics.stableHumHz ? `STABLE HUM: ${metrics.stableHumHz} Hz` : 'NO PERSISTENT HUM'}</strong>
+              <strong>
+                {metrics.stableHumHz
+                  ? `POSSIBLE STEADY HUM: ${metrics.stableHumHz} Hz`
+                  : 'NO NARROW-BAND HUM CANDIDATE'}
+              </strong>
               <div className="banner-desc">
                 {metrics.stableHumHz
-                  ? `Continuous resonance detected (likely mains power grid or fan rotor).`
-                  : `Ambient room has no significant continuous electrical or motor drone.`}
+                  ? 'A stable narrow-band peak was found. This is a heuristic, not an electrical or mechanical diagnosis.'
+                  : 'No steady narrow-band peak currently exceeds the hum-detection heuristic threshold.'}
               </div>
             </div>
           </div>
@@ -150,6 +165,7 @@ export default function AcousticPatterns({
                 type="text"
                 className="gold-input"
                 value={customRoomName}
+                aria-label="Baseline room name"
                 onChange={(e) => setCustomRoomName(e.target.value)}
                 placeholder="Room Name (e.g. Studio Desk)"
               />
@@ -168,6 +184,26 @@ export default function AcousticPatterns({
                   BASELINE: <strong>{currentBaseline.roomName}</strong>
                 </div>
 
+                {baselines.length > 1 && onSelectBaseline && (
+                  <div className="baseline-selector-row">
+                    <label htmlFor="baseline-select" className="mini-label">
+                      STORED BASELINES:
+                    </label>
+                    <select
+                      id="baseline-select"
+                      className="gold-input"
+                      value={currentBaseline.id}
+                      onChange={(event) => onSelectBaseline(event.target.value)}
+                    >
+                      {baselines.map((baseline) => (
+                        <option key={baseline.id} value={baseline.id}>
+                          {baseline.roomName} — {new Date(baseline.createdAt).toLocaleString()}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
                 <div className="baseline-metrics-row">
                   <div>
                     <span className="mini-label">AMBIENT RMS:</span>{' '}
@@ -177,7 +213,23 @@ export default function AcousticPatterns({
                     <span className="mini-label">NOISE FLOOR:</span>{' '}
                     <span className="audio-readout">{currentBaseline.noiseFloorDbfs} dBFS</span>
                   </div>
+                  <div>
+                    <span className="mini-label">PROFILE DRIFT:</span>{' '}
+                    <span className="audio-readout">
+                      {(isListening ? metrics.profileDrift : 0).toFixed(1)}%
+                    </span>
+                  </div>
                 </div>
+
+                {onDeleteBaseline && (
+                  <button
+                    className="text-link-btn baseline-delete-btn"
+                    onClick={() => void onDeleteBaseline(currentBaseline.id)}
+                    title="Delete this stored baseline"
+                  >
+                    DELETE BASELINE
+                  </button>
+                )}
 
                 {baselineRmsDelta !== null && (
                   <div className="baseline-delta-card">
@@ -185,11 +237,11 @@ export default function AcousticPatterns({
                     <div className="delta-values">
                       <span
                         className={`delta-badge ${
-                          baselineRmsDelta > 3
+                          baselineRmsDelta >= baselineThreshold
                             ? 'delta-high'
-                            : baselineRmsDelta < -3
-                            ? 'delta-low'
-                            : 'delta-neutral'
+                            : baselineRmsDelta <= -baselineThreshold
+                              ? 'delta-low'
+                              : 'delta-neutral'
                         }`}
                       >
                         {baselineRmsDelta > 0 ? `+${baselineRmsDelta}` : baselineRmsDelta} dB
@@ -200,11 +252,11 @@ export default function AcousticPatterns({
                         </span>
                       )}
                       <span className="delta-note">
-                        {baselineRmsDelta > 4
-                          ? 'Acoustic activity significantly above ambient room baseline.'
-                          : baselineRmsDelta < -2
-                          ? 'Room is quieter than baseline reference.'
-                          : 'Acoustic environment is stable at ambient reference.'}
+                        {isNotableDeparture
+                          ? baselineRmsDelta > 0
+                            ? 'Sustained level is meaningfully above the stored ambient baseline.'
+                            : 'Room is meaningfully quieter than the stored baseline.'
+                          : 'Current level is within the baseline hysteresis band.'}
                       </span>
                     </div>
                   </div>
@@ -232,9 +284,12 @@ export default function AcousticPatterns({
           {/* Sensitivity & Cooldown Sliders */}
           <div className="event-controls-row">
             <div className="slider-item">
-              <span className="slider-label">SENSITIVITY: {settings.eventSensitivity}</span>
-              <input
-                type="range"
+                <label className="slider-label" htmlFor="event-sensitivity">
+                  SENSITIVITY: {settings.eventSensitivity}
+                </label>
+                <input
+                  id="event-sensitivity"
+                  type="range"
                 min="1"
                 max="10"
                 value={settings.eventSensitivity}
@@ -243,9 +298,12 @@ export default function AcousticPatterns({
               />
             </div>
             <div className="slider-item">
-              <span className="slider-label">COOLDOWN: {settings.eventCooldownMs}ms</span>
-              <input
-                type="range"
+                <label className="slider-label" htmlFor="event-cooldown">
+                  COOLDOWN: {settings.eventCooldownMs}ms
+                </label>
+                <input
+                  id="event-cooldown"
+                  type="range"
                 min="200"
                 max="1500"
                 step="100"
@@ -260,12 +318,17 @@ export default function AcousticPatterns({
           <div className="event-list-container">
             {events.length === 0 ? (
               <div className="empty-events-notice">
-                Listening for transient impacts, claps, speech formants, or sustained drones...
+                Listening for amplitude transients, stable tones, ambient changes, and user markers.
+                Detected labels are heuristics, not verified source identification.
               </div>
             ) : (
               events.map((ev) => (
                 <div key={ev.id} className={`event-row event-type-${ev.type}`}>
-                  <div className="event-time audio-readout">{ev.timestampFormatted}</div>
+                  <div className="event-time audio-readout">
+                    {ev.timeOffsetSec !== undefined
+                      ? `+${ev.timeOffsetSec.toFixed(1)}s`
+                      : ev.timestampFormatted}
+                  </div>
                   <div className="event-details">
                     <div className="event-title">
                       <span className="event-type-badge">{ev.type.toUpperCase()}</span>

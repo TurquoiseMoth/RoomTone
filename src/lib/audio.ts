@@ -1,6 +1,6 @@
 /**
- * Web Audio capture graph: device enumeration, stream acquisition and the
- * [MediaStream] -> [Source] -> [AnalyserNode] chain.
+ * Web Audio capture graph: device enumeration, stream acquisition, recording
+ * and the [MediaStream] -> [Source] -> [AnalyserNode] chain.
  */
 
 import type { AudioNodes, AudioInputDevice } from '../types/audio'
@@ -37,17 +37,19 @@ export function formatAudioError(err: unknown): string {
   switch (err.name) {
     case 'NotAllowedError':
     case 'PermissionDeniedError':
-      return 'Microphone permission was denied. Please allow microphone access in your browser site settings.'
+      return 'Microphone permission was denied. Allow microphone access in browser site settings, then retry.'
     case 'NotFoundError':
     case 'DevicesNotFoundError':
-      return 'No audio input hardware was found. Check that your microphone or headset is connected.'
+      return 'No audio input hardware was found. Connect a microphone or headset, then retry.'
     case 'NotReadableError':
     case 'TrackStartError':
-      return 'Microphone is already in use by another application or OS service. Close other audio apps and retry.'
+      return 'The microphone is already in use by another application or OS service. Close other audio apps, then retry.'
     case 'OverconstrainedError':
-      return 'The requested microphone hardware is no longer available. Re-selecting default input.'
+      return 'The selected microphone is no longer available. Choose another input device.'
     case 'AbortError':
       return 'Audio setup was interrupted. Please retry.'
+    case 'SecurityError':
+      return 'Microphone access is blocked by the browser or page security policy.'
     default:
       return err.message || 'Failed to initialize audio capture.'
   }
@@ -60,8 +62,9 @@ export function formatAudioError(err: unknown): string {
  * Fallback order:
  *   1. exact device + fully disabled OS DSP (ideal for acoustic analysis)
  *   2. exact device + browser-default processing (BT HFP devices often reject DSP flags)
- *   3. default input + disabled DSP (deviceId rotated/unavailable — OverconstrainedError)
- *   4. plain default `{ audio: true }` (last resort)
+ *   3. ideal device + disabled DSP (device id rotated/unavailable)
+ *   4. default input + disabled DSP
+ *   5. plain default `{ audio: true }` (last resort)
  */
 async function openAudioStream(deviceId?: string): Promise<MediaStream> {
   const rawDsp: MediaTrackConstraints = {
@@ -73,7 +76,6 @@ async function openAudioStream(deviceId?: string): Promise<MediaStream> {
   const attempts: MediaStreamConstraints[] = []
 
   if (deviceId) {
-    // Prefer an exact match but allow browsers to fall back if the id is a non-standard one
     attempts.push({ audio: { ...rawDsp, deviceId: { exact: deviceId } } })
     attempts.push({ audio: { deviceId: { exact: deviceId } } })
     attempts.push({ audio: { ...rawDsp, deviceId: { ideal: deviceId } } })
@@ -88,7 +90,6 @@ async function openAudioStream(deviceId?: string): Promise<MediaStream> {
     } catch (err) {
       lastError = err
       const name = err instanceof Error ? err.name : ''
-      // Permission denial is terminal — retrying other constraints will not help
       if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
         throw err
       }
@@ -99,41 +100,62 @@ async function openAudioStream(deviceId?: string): Promise<MediaStream> {
 }
 
 /**
- * Initializes microphone access with studio raw acoustic profile (disabling OS voice processing filters)
- * and builds the Web Audio analysis graph.
+ * Initializes microphone access with a raw acoustic profile (disabling OS voice
+ * processing filters where permitted) and builds the analysis graph.
  */
 export async function setupAudio(
   deviceId?: string,
   fftSize: 256 | 512 | 1024 | 2048 | 4096 = 2048,
   smoothingTimeConstant = 0.8
 ): Promise<AudioNodes> {
-  const stream = await openAudioStream(deviceId)
-
-  const AudioContextClass =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
-
-  // Use 'interactive' latency hint for responsive visual feedback
-  const context = new AudioContextClass({ latencyHint: 'interactive' })
-
-  if (context.state === 'suspended') {
-    await context.resume()
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new Error('This browser does not support microphone capture (getUserMedia is unavailable).')
   }
 
-  const source = context.createMediaStreamSource(stream)
-  const analyser = context.createAnalyser()
-  analyser.fftSize = fftSize
-  analyser.smoothingTimeConstant = smoothingTimeConstant
-  analyser.minDecibels = -100
-  analyser.maxDecibels = 0
+  const stream = await openAudioStream(deviceId)
+  let context: AudioContext | null = null
 
-  source.connect(analyser)
+  try {
+    const AudioContextClass =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
 
-  return { context, stream, source, analyser }
+    if (!AudioContextClass) {
+      throw new Error('This browser does not support the Web Audio API.')
+    }
+
+    context = new AudioContextClass({ latencyHint: 'interactive' })
+
+    if (context.state === 'suspended') {
+      await context.resume()
+    }
+
+    const source = context.createMediaStreamSource(stream)
+    const analyser = context.createAnalyser()
+    analyser.fftSize = fftSize
+    analyser.smoothingTimeConstant = Math.max(0, Math.min(0.95, smoothingTimeConstant))
+    analyser.minDecibels = -100
+    analyser.maxDecibels = 0
+    source.connect(analyser)
+
+    return { context, stream, source, analyser }
+  } catch (error) {
+    stream.getTracks().forEach((track) => {
+      try {
+        track.stop()
+      } catch {
+        // Ignore cleanup failure.
+      }
+    })
+    if (context && context.state !== 'closed') {
+      void context.close().catch(() => {})
+    }
+    throw error
+  }
 }
 
 /**
- * Dynamically reconfigures an active AnalyserNode without tearing down the audio stream.
+ * Dynamically reconfigures an active AnalyserNode without tearing down the stream.
  */
 export function reconfigureAnalyser(
   analyser: AnalyserNode,
@@ -146,77 +168,110 @@ export function reconfigureAnalyser(
   analyser.smoothingTimeConstant = Math.max(0, Math.min(0.95, smoothingTimeConstant))
 }
 
-/**
- * Starts recording raw audio from the stream if supported.
- */
-export function createSessionRecorder(stream: MediaStream): {
+export interface SessionRecorder {
   recorder: MediaRecorder
+  mimeType: string
   stopAndGetBlob: () => Promise<Blob>
-} | null {
-  if (typeof MediaRecorder === 'undefined') return null
+}
 
-  // Check supported mime types
-  const mimeType = [
-    'audio/webm;codecs=opus',
-    'audio/webm',
-    'audio/ogg;codecs=opus',
-    'audio/mp4',
-  ].find((type) => MediaRecorder.isTypeSupported(type))
+export function isSessionAudioRecordingSupported(): boolean {
+  return (
+    typeof MediaRecorder !== 'undefined' &&
+    typeof MediaRecorder.isTypeSupported === 'function'
+  )
+}
+
+/**
+ * Starts recording raw audio from the stream if supported. Stop is idempotent.
+ */
+export function createSessionRecorder(stream: MediaStream): SessionRecorder | null {
+  if (!isSessionAudioRecordingSupported()) return null
+
+  const mimeType =
+    [
+      'audio/webm;codecs=opus',
+      'audio/webm',
+      'audio/ogg;codecs=opus',
+      'audio/mp4',
+    ].find((type) => MediaRecorder.isTypeSupported(type)) ?? ''
 
   try {
     const chunks: Blob[] = []
     const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined)
+    let stopPromise: Promise<Blob> | null = null
 
-    recorder.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) {
-        chunks.push(e.data)
+    recorder.ondataavailable = (event) => {
+      if (event.data && event.data.size > 0) {
+        chunks.push(event.data)
       }
     }
 
-    recorder.start(500) // 500ms chunks
+    recorder.start(500)
 
     const stopAndGetBlob = (): Promise<Blob> => {
-      return new Promise((resolve) => {
-        recorder.onstop = () => {
-          const finalBlob = new Blob(chunks, { type: mimeType || 'audio/webm' })
-          resolve(finalBlob)
+      if (stopPromise) return stopPromise
+
+      stopPromise = new Promise<Blob>((resolve, reject) => {
+        const finish = () => {
+          resolve(new Blob(chunks, { type: recorder.mimeType || mimeType || 'audio/webm' }))
         }
-        recorder.stop()
+
+        if (recorder.state === 'inactive') {
+          finish()
+          return
+        }
+
+        recorder.onstop = finish
+        recorder.onerror = () => {
+          reject(new Error('The browser failed while finalizing the audio recording.'))
+        }
+
+        try {
+          recorder.stop()
+        } catch (error) {
+          reject(error instanceof Error ? error : new Error('Could not stop audio recording.'))
+        }
       })
+
+      return stopPromise
     }
 
-    return { recorder, stopAndGetBlob }
+    return {
+      recorder,
+      mimeType: recorder.mimeType || mimeType || 'audio/webm',
+      stopAndGetBlob,
+    }
   } catch {
     return null
   }
 }
 
 /**
- * Cleanly releases all audio hardware resources, stops media tracks, and closes AudioContext.
+ * Cleanly releases all audio hardware resources, stops media tracks and closes
+ * the AudioContext. Safe to call more than once.
  */
 export function teardownAudio(nodes: AudioNodes): void {
   try {
-    if (nodes.source) {
-      nodes.source.disconnect()
-    }
-    if (nodes.analyser) {
-      nodes.analyser.disconnect()
-    }
+    nodes.source.disconnect()
   } catch {
-    // Ignore if already disconnected
+    // Already disconnected.
   }
 
-  // Turn off hardware recording indicator LED
+  try {
+    nodes.analyser.disconnect()
+  } catch {
+    // Already disconnected.
+  }
+
   try {
     nodes.stream.getTracks().forEach((track) => {
       track.stop()
     })
   } catch {
-    // Ignore
+    // Ignore cleanup failure.
   }
 
-  // Free system audio subsystem thread
-  if (nodes.context && nodes.context.state !== 'closed') {
+  if (nodes.context.state !== 'closed') {
     void nodes.context.close().catch(() => {})
   }
 }

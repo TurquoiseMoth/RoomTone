@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
-import type { SoundEvent } from '../types/audio'
+import type { AudioConnectionStatus, SoundEvent } from '../types/audio'
 import Icon from './Icon'
 
 interface WaveformProps {
   analyser: AnalyserNode | null
   isListening: boolean
+  status?: AudioConnectionStatus
   events?: SoundEvent[]
   sampleRate?: number
 }
@@ -12,20 +13,26 @@ interface WaveformProps {
 export default function Waveform({
   analyser,
   isListening,
+  status = 'disconnected',
   events = [],
   sampleRate = 48000,
 }: WaveformProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const [isFrozen, setIsFrozen] = useState(false)
   const [scaleMode, setScaleMode] = useState<'auto' | 1 | 2 | 5 | 10>('auto')
-  const [hoverInfo, setHoverInfo] = useState<{ ms: number; amplitude: number; x: number; y: number } | null>(null)
+  const [hoverInfo, setHoverInfo] = useState<{
+    ms: number
+    amplitude: number
+    x: number
+    y: number
+  } | null>(null)
   const [peakDisplay, setPeakDisplay] = useState<number>(0)
 
-  // Store frozen snapshot for static inspection
   const frozenBufferRef = useRef<Float32Array | null>(null)
+  const latestSamplesRef = useRef<Float32Array>(new Float32Array(2048))
+  const visibleSamplesRef = useRef<Float32Array>(new Float32Array(2048))
   const isFrozenRef = useRef(isFrozen)
   const scaleModeRef = useRef(scaleMode)
-  const eventsRef = useRef(events)
 
   useEffect(() => {
     isFrozenRef.current = isFrozen
@@ -35,21 +42,12 @@ export default function Waveform({
     scaleModeRef.current = scaleMode
   }, [scaleMode])
 
-  useEffect(() => {
-    eventsRef.current = events
-  }, [events])
-
   const handleClear = useCallback(() => {
     frozenBufferRef.current = null
-    const canvas = canvasRef.current
-    if (canvas) {
-      const ctx = canvas.getContext('2d')
-      if (ctx) {
-        ctx.fillStyle = '#070709'
-        ctx.fillRect(0, 0, canvas.width, canvas.height)
-      }
-    }
-  }, [])
+    setIsFrozen(false)
+    setPeakDisplay(0)
+    visibleSamplesRef.current = new Float32Array(analyser?.fftSize ?? 2048)
+  }, [analyser])
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -57,64 +55,62 @@ export default function Waveform({
     const ctx = canvas.getContext('2d')
     if (!ctx) return
 
-    let animationId: number
-    const bufferLength = analyser ? analyser.fftSize : 2048
-    const liveSamples = new Float32Array(bufferLength)
-
-    // Ballistic auto-gain tracker
+    let animationId = 0
+    let liveSamples = new Float32Array(analyser?.fftSize ?? 2048)
     let smoothedAutoGain = 1.0
+    let lastPeakUpdate = 0
 
-    function render() {
-      if (!canvas || !ctx) return
+    const render = (timestamp: number) => {
+      const expectedLength = analyser?.fftSize ?? 2048
+      if (liveSamples.length !== expectedLength) {
+        liveSamples = new Float32Array(expectedLength)
+      }
+
+      let samplesToDraw: Float32Array
+      if (isFrozenRef.current && frozenBufferRef.current) {
+        samplesToDraw = frozenBufferRef.current
+      } else if (analyser && isListening) {
+        analyser.getFloatTimeDomainData(liveSamples)
+        latestSamplesRef.current = liveSamples
+        samplesToDraw = liveSamples
+      } else {
+        samplesToDraw = analyser ? latestSamplesRef.current : liveSamples.fill(0)
+      }
+      visibleSamplesRef.current = samplesToDraw
 
       const dpr = window.devicePixelRatio || 1
       const width = canvas.width
       const height = canvas.height
       const centerY = height / 2
 
-      // 1. Fetch Audio Samples
-      let samplesToDraw: Float32Array
-      if (isFrozenRef.current && frozenBufferRef.current) {
-        samplesToDraw = frozenBufferRef.current
-      } else if (analyser && isListening) {
-        analyser.getFloatTimeDomainData(liveSamples)
-        samplesToDraw = liveSamples
-      } else {
-        samplesToDraw = liveSamples.fill(0)
-      }
-
-      // 2. Clear canvas
       ctx.fillStyle = '#070709'
       ctx.fillRect(0, 0, width, height)
 
-      // 3. Draw Grid Lines
       ctx.strokeStyle = 'rgba(212, 175, 55, 0.12)'
       ctx.lineWidth = 1 * dpr
       ctx.setLineDash([4 * dpr, 4 * dpr])
 
-      // Center reference zero-voltage line (solid gold highlight)
       ctx.beginPath()
       ctx.moveTo(0, centerY)
       ctx.lineTo(width, centerY)
       ctx.stroke()
 
-      // +0.5 and -0.5 amplitude guidelines
       ctx.beginPath()
       ctx.moveTo(0, height * 0.25)
       ctx.lineTo(width, height * 0.25)
       ctx.moveTo(0, height * 0.75)
       ctx.lineTo(width, height * 0.75)
       ctx.stroke()
-      ctx.setLineDash([]) // Reset dash
+      ctx.setLineDash([])
 
-      // 4. Calculate Peak and Gain Multiplier
       let maxAbs = 0
-      for (let i = 0; i < samplesToDraw.length; i++) {
-        const abs = Math.abs(samplesToDraw[i])
+      for (let index = 0; index < samplesToDraw.length; index++) {
+        const abs = Math.abs(samplesToDraw[index])
         if (abs > maxAbs) maxAbs = abs
       }
 
-      if (isListening && !isFrozenRef.current) {
+      if (isListening && !isFrozenRef.current && timestamp - lastPeakUpdate > 100) {
+        lastPeakUpdate = timestamp
         setPeakDisplay(Math.round(maxAbs * 1000) / 1000)
       }
 
@@ -127,68 +123,41 @@ export default function Waveform({
         gain = scaleModeRef.current
       }
 
-      // 5. Draw Waveform Trace
       ctx.beginPath()
       ctx.strokeStyle = '#D4AF37'
       ctx.lineWidth = 1.8 * dpr
       ctx.shadowColor = 'rgba(212, 175, 55, 0.6)'
       ctx.shadowBlur = 6 * dpr
 
-      const sliceWidth = width / (samplesToDraw.length - 1)
-      for (let i = 0; i < samplesToDraw.length; i++) {
-        let val = samplesToDraw[i] * gain
+      const sliceWidth = width / Math.max(1, samplesToDraw.length - 1)
+      for (let index = 0; index < samplesToDraw.length; index++) {
+        let value = samplesToDraw[index] * gain
+        if (Math.abs(value) < 0.005) value = 0
 
-        // Anti-jitter noise gate: damp sub-perceptual micro-tremors in dead-quiet rooms
-        if (Math.abs(val) < 0.005) {
-          val = 0
-        }
+        const x = index * sliceWidth
+        const y = centerY - value * (height * 0.45)
 
-        const x = i * sliceWidth
-        const y = centerY - val * (height * 0.45)
-
-        if (i === 0) {
-          ctx.moveTo(x, y)
-        } else {
-          ctx.lineTo(x, y)
-        }
+        if (index === 0) ctx.moveTo(x, y)
+        else ctx.lineTo(x, y)
       }
       ctx.stroke()
-      ctx.shadowBlur = 0 // Reset shadow
-
-      // 6. Draw Event Markers
-      const liveEvents = eventsRef.current
-      if (liveEvents.length > 0 && isListening) {
-        ctx.fillStyle = '#FFF5C2'
-        ctx.font = `${9 * dpr}px Bahnschrift, system-ui`
-        const recentEvents = liveEvents.slice(0, 3)
-        recentEvents.forEach((ev, idx) => {
-          const markerX = width - (idx + 1) * (60 * dpr)
-          ctx.strokeStyle = 'rgba(255, 245, 194, 0.7)'
-          ctx.beginPath()
-          ctx.moveTo(markerX, 10 * dpr)
-          ctx.lineTo(markerX, height - 10 * dpr)
-          ctx.stroke()
-
-          ctx.fillText(ev.label.slice(0, 10), markerX + 4 * dpr, 20 * dpr + idx * 12 * dpr)
-        })
-      }
+      ctx.shadowBlur = 0
 
       animationId = requestAnimationFrame(render)
     }
 
-    function handleResize() {
-      if (!canvas) return
+    const handleResize = () => {
       const rect = canvas.getBoundingClientRect()
       const dpr = window.devicePixelRatio || 1
-      canvas.width = Math.floor(rect.width * dpr)
-      canvas.height = Math.floor(rect.height * dpr)
+      canvas.width = Math.max(1, Math.floor(rect.width * dpr))
+      canvas.height = Math.max(1, Math.floor(rect.height * dpr))
     }
 
     handleResize()
     const resizeObserver = new ResizeObserver(handleResize)
     resizeObserver.observe(canvas)
 
-    render()
+    animationId = requestAnimationFrame(render)
 
     return () => {
       cancelAnimationFrame(animationId)
@@ -197,7 +166,7 @@ export default function Waveform({
   }, [analyser, isListening])
 
   const toggleFreeze = () => {
-    if (!isFrozen && analyser) {
+    if (!isFrozen && analyser && isListening) {
       const snap = new Float32Array(analyser.fftSize)
       analyser.getFloatTimeDomainData(snap)
       frozenBufferRef.current = snap
@@ -208,62 +177,93 @@ export default function Waveform({
     }
   }
 
-  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const handleMouseMove = (event: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current
-    if (!canvas || !analyser) return
+    if (!canvas) return
     const rect = canvas.getBoundingClientRect()
-    const mouseX = e.clientX - rect.left
-    const mouseY = e.clientY - rect.top
+    const mouseX = event.clientX - rect.left
+    const mouseY = event.clientY - rect.top
+    const samples = visibleSamplesRef.current
 
-    const normX = Math.max(0, Math.min(1, mouseX / rect.width))
-    const totalMs = (analyser.fftSize / sampleRate) * 1000
-    const currentMs = Math.round(normX * totalMs * 10) / 10
+    const normalizedX = Math.max(0, Math.min(1, mouseX / Math.max(1, rect.width)))
+    const sampleIndex = Math.min(
+      Math.max(0, Math.round(normalizedX * (samples.length - 1))),
+      Math.max(0, samples.length - 1)
+    )
+    const secondsPerWindow = samples.length / Math.max(1, sampleRate)
+    const currentMs = Math.round(normalizedX * secondsPerWindow * 1000 * 10) / 10
+    const amplitude = samples.length > 0 ? samples[sampleIndex] : 0
 
-    const normY = (rect.height / 2 - mouseY) / (rect.height / 2)
-    const amplitude = Math.round(normY * 1000) / 1000
-
-    setHoverInfo({ ms: currentMs, amplitude, x: mouseX, y: mouseY })
+    setHoverInfo({
+      ms: currentMs,
+      amplitude: Math.round(amplitude * 1000) / 1000,
+      x: mouseX,
+      y: mouseY,
+    })
   }
 
-  const handleMouseLeave = () => {
-    setHoverInfo(null)
-  }
+  const statusLabel = isFrozen
+    ? 'FROZEN'
+    : status === 'active'
+      ? 'LIVE'
+      : status === 'paused'
+        ? 'PAUSED'
+        : status === 'requesting' || status === 'connecting'
+          ? 'CONNECTING'
+          : status === 'error'
+            ? 'ERROR'
+            : 'OFFLINE'
+
+  const statusClass =
+    statusLabel === 'LIVE'
+      ? 'text-gold'
+      : statusLabel === 'FROZEN'
+        ? 'text-amber'
+        : statusLabel === 'ERROR'
+          ? 'text-red'
+          : 'text-muted'
+
+  const latestEvent = events[0]
+  const windowSeconds = (analyser?.fftSize ?? 2048) / Math.max(1, sampleRate)
+  const windowLabel =
+    windowSeconds < 0.1
+      ? `${Math.round(windowSeconds * 1000)} ms`
+      : `${windowSeconds.toFixed(1)} s`
 
   return (
     <div className="analyzer-panel waveform-panel">
-      {/* Panel Top Toolbar */}
       <div className="panel-toolbar">
         <div className="panel-title">
-          <Icon name="waveform" className="panel-icon" /> LIVE OSCILLOSCOPE WAVEFORM
+          <Icon name="waveform" className="panel-icon" /> OSCILLOSCOPE WAVEFORM
         </div>
 
         <div className="panel-actions">
-          {/* Scale Control */}
           <div className="button-group">
             <span className="toolbar-label">SCALE:</span>
-            {(['auto', 1, 2, 5] as const).map((s) => (
+            {(['auto', 1, 2, 5] as const).map((scale) => (
               <button
-                key={s}
-                className={`mini-btn ${scaleMode === s ? 'active' : ''}`}
-                onClick={() => setScaleMode(s)}
-                title={s === 'auto' ? 'Automatic amplitude zoom' : `Fixed ${s}x zoom`}
+                key={scale}
+                className={`mini-btn ${scaleMode === scale ? 'active' : ''}`}
+                onClick={() => setScaleMode(scale)}
+                title={scale === 'auto' ? 'Automatic amplitude zoom' : `Fixed ${scale}x zoom`}
+                aria-pressed={scaleMode === scale}
               >
-                {s === 'auto' ? 'AUTO' : `${s}x`}
+                {scale === 'auto' ? 'AUTO' : `${scale}x`}
               </button>
             ))}
           </div>
 
-          {/* Freeze / Unfreeze */}
           <button
             className={`mini-btn action-btn ${isFrozen ? 'frozen' : ''}`}
             onClick={toggleFreeze}
             title="Freeze waveform frame for detailed inspection"
+            aria-pressed={isFrozen}
+            disabled={!analyser || !isListening}
           >
             <Icon name={isFrozen ? 'play' : 'pause'} className="btn-icon" />
             {isFrozen ? 'RESUME' : 'FREEZE'}
           </button>
 
-          {/* Clear */}
           <button
             className="mini-btn action-btn"
             onClick={handleClear}
@@ -275,26 +275,30 @@ export default function Waveform({
         </div>
       </div>
 
-      {/* Canvas Viewport */}
       <div className="canvas-container">
         <canvas
           ref={canvasRef}
           className="waveform-canvas"
           onMouseMove={handleMouseMove}
-          onMouseLeave={handleMouseLeave}
+          onMouseLeave={() => setHoverInfo(null)}
+          role="img"
+          aria-label={`Oscilloscope waveform, ${statusLabel.toLowerCase()}, sample peak ${peakDisplay.toFixed(3)}, ${windowLabel} window`}
         />
 
-        {/* HUD Overlay Stats */}
         <div className="canvas-hud-overlay top-left">
           <span className="hud-metric">
             PEAK: <strong className="audio-readout">{peakDisplay.toFixed(3)}</strong>
           </span>
           <span className="hud-metric">
-            STATUS: <strong className={isFrozen ? 'text-amber' : 'text-gold'}>{isFrozen ? 'FROZEN' : 'LIVE'}</strong>
+            STATUS: <strong className={statusClass}>{statusLabel}</strong>
           </span>
+          {latestEvent && (
+            <span className="hud-metric hud-event">
+              LAST: <strong>{latestEvent.label.slice(0, 32)}</strong>
+            </span>
+          )}
         </div>
 
-        {/* Interactive Hover Tooltip Crosshair */}
         {hoverInfo && (
           <div
             className="canvas-tooltip"
@@ -303,13 +307,19 @@ export default function Waveform({
               top: Math.max(10, hoverInfo.y - 40),
             }}
           >
-            <div>OFFSET: <span className="audio-readout">{hoverInfo.ms} ms</span></div>
-            <div>AMP: <span className="audio-readout">{hoverInfo.amplitude > 0 ? `+${hoverInfo.amplitude}` : hoverInfo.amplitude}</span></div>
+            <div>
+              OFFSET: <span className="audio-readout">{hoverInfo.ms} ms</span>
+            </div>
+            <div>
+              SAMPLE:{' '}
+              <span className="audio-readout">
+                {hoverInfo.amplitude > 0 ? `+${hoverInfo.amplitude}` : hoverInfo.amplitude}
+              </span>
+            </div>
           </div>
         )}
       </div>
 
-      {/* Axis Scale Labels */}
       <div className="panel-axis-footer">
         <span>-1.0</span>
         <span>-0.5</span>

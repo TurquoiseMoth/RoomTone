@@ -42,7 +42,12 @@ export default function MessagesLog({
           <Icon name="log" className="panel-icon" /> DIAGNOSTICS &amp; SYSTEM LOG
         </div>
         {onClear && (
-          <button className="text-link-btn" onClick={onClear} title="Clear diagnostic messages">
+          <button
+            className="text-link-btn"
+            onClick={onClear}
+            title="Clear diagnostic messages"
+            aria-label="Clear diagnostic log"
+          >
             CLEAR
           </button>
         )}
@@ -50,12 +55,16 @@ export default function MessagesLog({
 
       {/* Actionable Error Banner with Retry */}
       {errorMessage && (
-        <div className="diagnostics-error-banner">
+        <div className="diagnostics-error-banner" role="alert">
           <div className="error-message-text">
             <strong>HARDWARE / PERMISSION ERROR:</strong> {errorMessage}
           </div>
           {onRetry && (
-            <button className="mini-btn retry-btn" onClick={onRetry}>
+            <button
+              className="mini-btn retry-btn"
+              onClick={onRetry}
+              aria-label="Retry microphone connection"
+            >
               <Icon name="refresh" className="btn-icon" />
               RETRY CONNECTION
             </button>
@@ -64,7 +73,13 @@ export default function MessagesLog({
       )}
 
       {/* Messages Stream */}
-      <div className="diagnostics-scroll-container" ref={scrollRef}>
+      <div
+        className="diagnostics-scroll-container"
+        ref={scrollRef}
+        role="log"
+        aria-live="polite"
+        aria-label="Diagnostic messages, newest first"
+      >
         {reversed.length === 0 ? (
           <div className="empty-log-notice">No diagnostic events recorded yet.</div>
         ) : (

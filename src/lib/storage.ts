@@ -1,183 +1,380 @@
-/**
- * IndexedDB-backed session storage plus CSV/JSON export helpers.
- */
+/** IndexedDB persistence for sessions and room baselines, plus export helpers. */
 
-import type { SavedSession } from '../types/audio'
+import { normalizeSavedSession, sortSessionsByCreatedAt } from './session'
+import type { RoomBaseline, SavedSession } from '../types/audio'
 
 const DB_NAME = 'roomtone_acoustic_db'
-const DB_VERSION = 1
-const SESSIONS_STORE = 'sessions'
+const DB_VERSION = 2
+const SESSION_STORE = 'sessions'
+const BASELINE_STORE = 'baselines'
 
-/**
- * Initializes and upgrades the IndexedDB database schema.
- */
+let databasePromise: Promise<IDBDatabase> | null = null
+
+function isIndexedDbAvailable(): boolean {
+  return typeof indexedDB !== 'undefined'
+}
+
 function openDatabase(): Promise<IDBDatabase> {
+  if (!isIndexedDbAvailable()) {
+    return Promise.reject(new Error('IndexedDB is unavailable in this browser.'))
+  }
+
   return new Promise((resolve, reject) => {
-    if (!window.indexedDB) {
-      reject(new Error('IndexedDB is not supported in this browser environment.'))
-      return
-    }
+    const request = indexedDB.open(DB_NAME, DB_VERSION)
 
-    const request = window.indexedDB.open(DB_NAME, DB_VERSION)
-
-    request.onupgradeneeded = (event) => {
-      const db = (event.target as IDBOpenDBRequest).result
-      if (!db.objectStoreNames.contains(SESSIONS_STORE)) {
-        db.createObjectStore(SESSIONS_STORE, { keyPath: 'id' })
+    request.onupgradeneeded = () => {
+      const database = request.result
+      if (!database.objectStoreNames.contains(SESSION_STORE)) {
+        const sessionStore = database.createObjectStore(SESSION_STORE, { keyPath: 'id' })
+        sessionStore.createIndex('createdAt', 'createdAt', { unique: false })
+      }
+      if (!database.objectStoreNames.contains(BASELINE_STORE)) {
+        const baselineStore = database.createObjectStore(BASELINE_STORE, { keyPath: 'id' })
+        baselineStore.createIndex('createdAt', 'createdAt', { unique: false })
       }
     }
-
-    request.onsuccess = () => resolve(request.result)
-    request.onerror = () => reject(request.error || new Error('Failed to open database'))
-  })
-}
-
-/**
- * Saves or updates a session in IndexedDB.
- */
-export async function saveSessionToDB(session: SavedSession): Promise<void> {
-  const db = await openDatabase()
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(SESSIONS_STORE, 'readwrite')
-    const store = tx.objectStore(SESSIONS_STORE)
-    const request = store.put(session)
-
-    request.onsuccess = () => resolve()
-    request.onerror = () => reject(request.error)
-  })
-}
-
-/**
- * Retrieves all saved sessions ordered by creation date descending.
- */
-export async function getAllSessionsFromDB(): Promise<SavedSession[]> {
-  const db = await openDatabase()
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(SESSIONS_STORE, 'readonly')
-    const store = tx.objectStore(SESSIONS_STORE)
-    const request = store.getAll()
 
     request.onsuccess = () => {
-      const sessions = (request.result as SavedSession[]) || []
-      sessions.sort((a, b) => b.createdAt - a.createdAt)
-      resolve(sessions)
-    }
-    request.onerror = () => reject(request.error)
-  })
-}
-
-/**
- * Deletes a session by its unique ID.
- */
-export async function deleteSessionFromDB(id: string): Promise<void> {
-  const db = await openDatabase()
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(SESSIONS_STORE, 'readwrite')
-    const store = tx.objectStore(SESSIONS_STORE)
-    const request = store.delete(id)
-
-    request.onsuccess = () => resolve()
-    request.onerror = () => reject(request.error)
-  })
-}
-
-/**
- * Queries estimated storage usage and quota from the browser.
- */
-export async function getStorageEstimate(): Promise<{ usageMb: number; quotaMb: number }> {
-  if (navigator.storage && navigator.storage.estimate) {
-    try {
-      const { usage = 0, quota = 0 } = await navigator.storage.estimate()
-      return {
-        usageMb: Math.round((usage / (1024 * 1024)) * 10) / 10,
-        quotaMb: Math.round((quota / (1024 * 1024)) * 10) / 10,
+      const database = request.result
+      database.onversionchange = () => {
+        database.close()
+        databasePromise = null
       }
-    } catch {
-      // Fallback if permission/origin error
+      resolve(database)
     }
-  }
-  return { usageMb: 0, quotaMb: 0 }
-}
 
-/**
- * Generates and triggers browser download for a CSV file of the session timeline and events.
- */
-export function exportSessionToCSV(session: SavedSession): void {
-  const rows: string[] = []
+    request.onerror = () => {
+      databasePromise = null
+      reject(request.error ?? new Error('Could not open the RoomTone database.'))
+    }
 
-  // 1. Session Metadata Header
-  rows.push('# RoomTone Acoustic Session Export')
-  rows.push(`# Session Name: ${session.name}`)
-  rows.push(`# Date: ${new Date(session.createdAt).toISOString()}`)
-  rows.push(`# Device: ${session.deviceLabel}`)
-  rows.push(`# Sample Rate: ${session.sampleRate} Hz`)
-  rows.push(`# FFT Size: ${session.fftSize}`)
-  rows.push(`# Duration: ${session.durationSeconds.toFixed(1)} s`)
-  rows.push(`# Min dBFS: ${session.metricsSummary.minDbfs}`)
-  rows.push(`# Max dBFS: ${session.metricsSummary.maxDbfs}`)
-  rows.push(`# Avg dBFS: ${session.metricsSummary.avgDbfs}`)
-  rows.push('')
-
-  // 2. Timeline Series Table
-  rows.push('Time (s),RMS (dBFS),Peak (dBFS),Dominant Frequency (Hz)')
-  for (const pt of session.timeline) {
-    rows.push(
-      `${pt.timeOffsetSec.toFixed(2)},${pt.rmsDbfs.toFixed(1)},${pt.peakDbfs.toFixed(1)},${pt.dominantHz.toFixed(1)}`
-    )
-  }
-
-  // 3. Detected Events Table
-  if (session.events.length > 0) {
-    rows.push('')
-    rows.push('# Detected Sound Events')
-    rows.push('Timestamp,Type,Label,Peak (dBFS),Duration (ms),Confidence (%)')
-    for (const ev of session.events) {
-      rows.push(
-        `"${ev.timestampFormatted}","${ev.type}","${ev.label}",${ev.peakDbfs},${ev.durationMs},${ev.confidence}`
+    request.onblocked = () => {
+      databasePromise = null
+      reject(
+        new Error(
+          'The RoomTone database is blocked by another open tab. Close other RoomTone tabs and retry.'
+        )
       )
     }
+  })
+}
+
+async function getDatabase(): Promise<IDBDatabase> {
+  if (!databasePromise) {
+    databasePromise = openDatabase()
+  }
+  try {
+    return await databasePromise
+  } catch (error) {
+    databasePromise = null
+    throw error
+  }
+}
+
+export function closeDatabase(): void {
+  const pending = databasePromise
+  databasePromise = null
+  if (pending) {
+    void pending.then((database) => database.close()).catch(() => {})
+  }
+}
+
+function isConnectionError(error: unknown): boolean {
+  return error instanceof Error && (error.name === 'InvalidStateError' || error.name === 'NotFoundError')
+}
+
+async function withDatabase<T>(action: (database: IDBDatabase) => Promise<T>): Promise<T> {
+  let lastError: unknown = null
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const database = await getDatabase()
+    try {
+      return await action(database)
+    } catch (error) {
+      lastError = error
+      if (attempt === 0 && isConnectionError(error)) {
+        databasePromise = null
+        continue
+      }
+      throw error
+    }
   }
 
-  const csvContent = rows.join('\r\n')
-  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' })
-  downloadBlob(blob, `${slugify(session.name)}_measurements.csv`)
+  throw lastError instanceof Error ? lastError : new Error('Database operation failed.')
 }
 
-/**
- * Generates and triggers browser download for a JSON file of the complete session data.
- */
-export function exportSessionToJSON(session: SavedSession): void {
-  // Exclude audioBlob binary from pure JSON export for portable text sharing
-  const exportable: Partial<SavedSession> = { ...session }
-  delete exportable.audioBlob
-  const jsonContent = JSON.stringify(exportable, null, 2)
-  const blob = new Blob([jsonContent], { type: 'application/json;charset=utf-8;' })
-  downloadBlob(blob, `${slugify(session.name)}_metadata.json`)
+function putRecord<T>(storeName: string, record: T): Promise<void> {
+  return withDatabase(
+    (database) =>
+      new Promise<void>((resolve, reject) => {
+        const transaction = database.transaction(storeName, 'readwrite')
+        const store = transaction.objectStore(storeName)
+        const request = store.put(record)
+
+        request.onerror = () => reject(request.error ?? new Error('Could not write the record.'))
+        transaction.oncomplete = () => resolve()
+        transaction.onerror = () =>
+          reject(transaction.error ?? new Error('The database transaction failed.'))
+        transaction.onabort = () =>
+          reject(transaction.error ?? new Error('The database transaction was aborted.'))
+      })
+  )
 }
 
-/**
- * Helper to download raw audio blob if recorded.
- */
-export function exportSessionAudio(session: SavedSession): void {
-  if (!session.audioBlob) return
-  downloadBlob(session.audioBlob, `${slugify(session.name)}_audio.webm`)
+function getAllRecords<T>(storeName: string): Promise<T[]> {
+  return withDatabase(
+    (database) =>
+      new Promise<T[]>((resolve, reject) => {
+        const transaction = database.transaction(storeName, 'readonly')
+        const store = transaction.objectStore(storeName)
+        const request = store.getAll()
+        let records: T[] = []
+
+        request.onsuccess = () => {
+          records = request.result as T[]
+        }
+        request.onerror = () =>
+          reject(request.error ?? new Error('Could not read records from the database.'))
+        transaction.oncomplete = () => resolve(records)
+        transaction.onerror = () =>
+          reject(transaction.error ?? new Error('The database transaction failed.'))
+        transaction.onabort = () =>
+          reject(transaction.error ?? new Error('The database transaction was aborted.'))
+      })
+  )
 }
 
-function downloadBlob(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  document.body.removeChild(a)
-  URL.revokeObjectURL(url)
+function deleteRecord(storeName: string, id: string): Promise<void> {
+  return withDatabase(
+    (database) =>
+      new Promise<void>((resolve, reject) => {
+        const transaction = database.transaction(storeName, 'readwrite')
+        const request = transaction.objectStore(storeName).delete(id)
+
+        request.onerror = () => reject(request.error ?? new Error('Could not delete the record.'))
+        transaction.oncomplete = () => resolve()
+        transaction.onerror = () =>
+          reject(transaction.error ?? new Error('The database transaction failed.'))
+        transaction.onabort = () =>
+          reject(transaction.error ?? new Error('The database transaction was aborted.'))
+      })
+  )
 }
 
-function slugify(text: string): string {
-  return text
-    .toLowerCase()
-    .replace(/[^\w\s-]/g, '')
+export async function saveSessionToDB(session: SavedSession): Promise<void> {
+  await putRecord(SESSION_STORE, session)
+}
+
+export async function getAllSessions(): Promise<SavedSession[]> {
+  const sessions = await getAllRecords<SavedSession>(SESSION_STORE)
+  return sortSessionsByCreatedAt(sessions.map((session) => normalizeSavedSession(session)))
+}
+
+export async function deleteSessionFromDB(id: string): Promise<void> {
+  await deleteRecord(SESSION_STORE, id)
+}
+
+export async function saveBaselineToDB(baseline: RoomBaseline): Promise<void> {
+  await putRecord(BASELINE_STORE, baseline)
+}
+
+export async function getAllBaselines(): Promise<RoomBaseline[]> {
+  const baselines = await getAllRecords<RoomBaseline>(BASELINE_STORE)
+  return [...baselines].sort((a, b) => b.createdAt - a.createdAt)
+}
+
+export async function deleteBaselineFromDB(id: string): Promise<void> {
+  await deleteRecord(BASELINE_STORE, id)
+}
+
+export async function getStorageEstimate(): Promise<{ usage: number; quota: number } | null> {
+  if (!navigator.storage?.estimate) return null
+  try {
+    const estimate = await navigator.storage.estimate()
+    return {
+      usage: estimate.usage ?? 0,
+      quota: estimate.quota ?? 0,
+    }
+  } catch {
+    return null
+  }
+}
+
+export function describeStorageError(error: unknown): string {
+  if (!(error instanceof Error)) {
+    return 'The browser could not save data. Session data remains available until this tab closes.'
+  }
+
+  switch (error.name) {
+    case 'QuotaExceededError':
+      return 'Browser storage is full. Delete old sessions or export and remove raw recordings, then retry.'
+    case 'InvalidStateError':
+      return 'The local database is temporarily unavailable. Retry the save.'
+    case 'VersionError':
+      return 'The local database version is newer than this app build. Reload RoomTone and retry.'
+    case 'NotAllowedError':
+    case 'SecurityError':
+      return 'The browser blocked local storage. Check private-browsing or site-storage permissions.'
+    case 'UnknownError':
+      return 'The browser reported an unknown storage failure. Export the session and retry after reloading.'
+    default:
+      return error.message || 'The session could not be saved to browser storage.'
+  }
+}
+
+export async function isLocalStorageAvailable(): Promise<boolean> {
+  if (!isIndexedDbAvailable()) return false
+  try {
+    const database = await getDatabase()
+    return database.objectStoreNames.length > 0
+  } catch {
+    return false
+  }
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  const exponent = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)))
+  const value = bytes / 1024 ** exponent
+  return `${value.toFixed(exponent === 0 ? 0 : 1)} ${units[exponent]}`
+}
+
+function sanitizeFilename(value: string): string {
+  const withoutControls = Array.from(value)
+    .map((character) => (character.charCodeAt(0) < 32 ? '-' : character))
+    .join('')
+  const sanitized = withoutControls
+    .replace(/[<>:"/\\|?*]/g, '-')
+    .replace(/\s+/g, ' ')
     .trim()
-    .replace(/\s+/g, '_') || 'session'
+    .slice(0, 80)
+  return sanitized || 'roomtone-session'
+}
+
+function triggerDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = filename
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+export function audioExtensionForMimeType(mimeType?: string): string {
+  const normalized = (mimeType ?? '').toLowerCase()
+  if (normalized.includes('ogg')) return 'ogg'
+  if (normalized.includes('mp4') || normalized.includes('m4a') || normalized.includes('aac')) {
+    return 'm4a'
+  }
+  return 'webm'
+}
+
+export function exportSessionAudio(session: SavedSession): void {
+  if (!session.audioBlob || session.audioBlob.size === 0) {
+    throw new Error('This session has no stored raw audio recording.')
+  }
+  const extension = audioExtensionForMimeType(session.audioMimeType || session.audioBlob.type)
+  triggerDownload(
+    session.audioBlob,
+    `${sanitizeFilename(session.name)}-${new Date(session.createdAt).toISOString().slice(0, 19).replace(/[:T]/g, '-')}.${extension}`
+  )
+}
+
+export function exportSessionAsJSON(session: SavedSession): void {
+  const { audioBlob: _audioBlob, ...metadata } = session
+  const payload = {
+    ...metadata,
+    exportedAt: new Date().toISOString(),
+    audioIncluded: false,
+    audioNote: _audioBlob
+      ? 'Raw audio is stored locally and is not included in this JSON export. Use Export Audio to download it.'
+      : 'This session has no raw audio recording.',
+  }
+  triggerDownload(
+    new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }),
+    `${sanitizeFilename(session.name)}-session.json`
+  )
+}
+
+function csvCell(value: string | number): string {
+  const raw = String(value)
+  const text =
+    typeof value === 'string' && /^[\s]*[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw
+  return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+}
+
+export function buildSessionCSV(session: SavedSession): string {
+  const header = [
+    'section',
+    'time_offset_sec',
+    'timestamp',
+    'rms_dbfs',
+    'peak_dbfs',
+    'dominant_hz',
+    'spectral_centroid_hz',
+    'noise_floor_dbfs',
+    'event_type',
+    'event_label',
+    'confidence',
+  ]
+
+  const rows: (string | number)[][] = [
+    [
+      'summary',
+      '',
+      new Date(session.createdAt).toISOString(),
+      session.metricsSummary.avgDbfs,
+      session.metricsSummary.peakDbfs,
+      session.metricsSummary.dominantHz,
+      session.metricsSummary.spectralCentroidHz,
+      session.metricsSummary.noiseFloorDbfs,
+      '',
+      `Leq ${session.metricsSummary.leqDbfs} dBFS; samples ${session.metricsSummary.sampleCount}`,
+      '',
+    ],
+  ]
+
+  for (const point of session.timeline) {
+    rows.push([
+      'timeline',
+      point.timeOffsetSec,
+      '',
+      point.rmsDbfs,
+      point.peakDbfs,
+      point.dominantHz,
+      point.spectralCentroidHz ?? '',
+      point.noiseFloorDbfs ?? '',
+      '',
+      '',
+      '',
+    ])
+  }
+
+  for (const event of session.events) {
+    rows.push([
+      'event',
+      event.timeOffsetSec ?? '',
+      event.timestampFormatted,
+      '',
+      event.peakDbfs,
+      event.dominantHz ?? '',
+      '',
+      '',
+      event.type,
+      event.label,
+      event.confidence,
+    ])
+  }
+
+  return [header, ...rows].map((row) => row.map(csvCell).join(',')).join('\r\n')
+}
+
+export function exportSessionAsCSV(session: SavedSession): void {
+  triggerDownload(
+    new Blob(['\uFEFF', buildSessionCSV(session)], { type: 'text/csv;charset=utf-8' }),
+    `${sanitizeFilename(session.name)}-session.csv`
+  )
 }

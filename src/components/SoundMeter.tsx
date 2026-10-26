@@ -4,6 +4,7 @@ import Icon from './Icon'
 
 interface SoundMeterProps {
   isListening: boolean
+  isRecordingSession?: boolean
   metrics: AcousticMetrics
   referenceOffsetDb?: number
   onReferenceOffsetChange?: (offset: number) => void
@@ -11,6 +12,7 @@ interface SoundMeterProps {
 
 export default function SoundMeter({
   isListening,
+  isRecordingSession = false,
   metrics,
   referenceOffsetDb = 0,
   onReferenceOffsetChange,
@@ -27,9 +29,11 @@ export default function SoundMeter({
 
     if (isListening) {
       levelHistoryRef.current.push(metrics.rmsDbfs)
-      if (levelHistoryRef.current.length > 60) {
+      if (levelHistoryRef.current.length > 600) {
         levelHistoryRef.current.shift()
       }
+    } else {
+      levelHistoryRef.current = []
     }
 
     const dpr = window.devicePixelRatio || 1
@@ -156,52 +160,59 @@ export default function SoundMeter({
           </div>
 
           <div className="readout-block">
-            <span className="readout-label">TRUE PEAK</span>
+            <span className="readout-label">SAMPLE PEAK</span>
             <span className="readout-value audio-readout">
               {isListening ? `${metrics.peakDbfs} dBFS` : '--'}
             </span>
           </div>
 
           <div className="readout-block">
-            <span className="readout-label">LEQ (3s AVG)</span>
+            <span className="readout-label">Leq (3s ENERGY)</span>
             <span className="readout-value audio-readout">
               {isListening ? `${metrics.leqDbfs} dBFS` : '--'}
             </span>
           </div>
 
           <div className="readout-block">
-            <span className="readout-label">NOISE FLOOR</span>
+            <span className="readout-label">NOISE FLOOR (P10)</span>
             <span className="readout-value audio-readout">
               {isListening ? `${metrics.noiseFloorDbfs} dBFS` : '--'}
             </span>
           </div>
 
           {/* Session Min / Max / Avg */}
-          <div className="session-stats-grid">
+          <div className="session-stats-grid" aria-label="Recording-scoped level statistics">
             <div className="mini-stat">
               <span className="stat-name">MIN</span>
               <span className="stat-val audio-readout">
-                {isListening ? `${metrics.sessionMinDbfs}` : '--'}
+                {isRecordingSession ? `${metrics.sessionMinDbfs}` : '--'}
               </span>
             </div>
             <div className="mini-stat">
-              <span className="stat-name">AVG</span>
+              <span className="stat-name">Leq</span>
               <span className="stat-val audio-readout">
-                {isListening ? `${metrics.sessionAvgDbfs}` : '--'}
+                {isRecordingSession ? `${metrics.sessionAvgDbfs}` : '--'}
               </span>
             </div>
             <div className="mini-stat">
               <span className="stat-name">MAX</span>
               <span className="stat-val audio-readout">
-                {isListening ? `${metrics.sessionMaxDbfs}` : '--'}
+                {isRecordingSession ? `${metrics.sessionMaxDbfs}` : '--'}
               </span>
             </div>
           </div>
 
           {/* Level History Sparkline Strip */}
           <div className="sparkline-container">
-            <div className="sparkline-header">30s LEVEL HISTORY</div>
-            <canvas ref={sparklineCanvasRef} width={180} height={42} className="sparkline-canvas" />
+            <div className="sparkline-header">30s LEVEL HISTORY (RMS dBFS)</div>
+            <canvas
+              ref={sparklineCanvasRef}
+              width={180}
+              height={42}
+              className="sparkline-canvas"
+              role="img"
+              aria-label={`${isListening ? metrics.rmsDbfs.toFixed(1) : 'inactive'} dBFS RMS level history`}
+            />
           </div>
 
           {/* Reference Level Offset Slider */}
@@ -219,6 +230,7 @@ export default function SoundMeter({
                 value={referenceOffsetDb}
                 onChange={(e) => onReferenceOffsetChange(Number(e.target.value))}
                 className="gold-slider"
+                aria-label="Reference level offset in decibels"
               />
             </div>
           )}
@@ -228,7 +240,10 @@ export default function SoundMeter({
             <span className="disclaimer-icon">
               <Icon name="warning" size={12} />
             </span>
-            <span>Digital relative dBFS. Not calibrated environmental dB SPL.</span>
+            <span>
+              Digital relative dBFS. Sample peak is not true peak. Leq is 3 s energy-equivalent;
+              P10 is the low tenth-percentile estimate. Not calibrated dB SPL.
+            </span>
           </div>
         </div>
       </div>

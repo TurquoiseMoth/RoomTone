@@ -1,6 +1,7 @@
 import type { AudioSettings, PanelVisibility } from '../types/audio'
 import { DEFAULT_SETTINGS } from '../hooks/useAudioAnalyzer'
 import Icon from './Icon'
+import { useDialogFocus } from '../hooks/useDialogFocus'
 
 interface AnalysisSettingsProps {
   isOpen: boolean
@@ -19,6 +20,7 @@ export default function AnalysisSettings({
   panelVisibility,
   onUpdatePanelVisibility,
 }: AnalysisSettingsProps) {
+  const drawerRef = useDialogFocus<HTMLDivElement>(isOpen, onClose)
   if (!isOpen) return null
 
   const handleResetDefaults = () => {
@@ -35,12 +37,25 @@ export default function AnalysisSettings({
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="settings-drawer" onClick={(e) => e.stopPropagation()}>
+      <div
+        ref={drawerRef}
+        className="settings-drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-drawer-title"
+        tabIndex={-1}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="drawer-header">
-          <div className="drawer-title">
+          <div className="drawer-title" id="settings-drawer-title">
             <Icon name="settings" className="panel-icon" /> ANALYSIS CONTROLS &amp; SETTINGS
           </div>
-          <button className="modal-close-btn" onClick={onClose} title="Close settings">
+          <button
+            className="modal-close-btn"
+            onClick={onClose}
+            title="Close settings"
+            aria-label="Close analysis settings"
+          >
             <Icon name="close" size={16} />
           </button>
         </div>
@@ -51,8 +66,9 @@ export default function AnalysisSettings({
             <div className="section-label">FFT SPECTRUM ENGINE</div>
 
             <div className="setting-row">
-              <label>FFT RESOLUTION (BINS):</label>
+              <label htmlFor="fft-resolution">FFT RESOLUTION (BINS):</label>
               <select
+                id="fft-resolution"
                 className="gold-select"
                 value={settings.fftSize}
                 onChange={(e) =>
@@ -70,10 +86,11 @@ export default function AnalysisSettings({
 
             <div className="setting-row">
               <div className="slider-header-flex">
-                <label>FFT SMOOTHING:</label>
+                <label htmlFor="fft-smoothing">FFT SMOOTHING:</label>
                 <span className="audio-readout">{settings.smoothingTimeConstant.toFixed(2)}</span>
               </div>
               <input
+                id="fft-smoothing"
                 type="range"
                 min="0.0"
                 max="0.95"
@@ -96,10 +113,11 @@ export default function AnalysisSettings({
 
             <div className="setting-row">
               <div className="slider-header-flex">
-                <label>DETECTION SENSITIVITY:</label>
+                <label htmlFor="settings-event-sensitivity">DETECTION SENSITIVITY:</label>
                 <span className="audio-readout">{settings.eventSensitivity} / 10</span>
               </div>
               <input
+                id="settings-event-sensitivity"
                 type="range"
                 min="1"
                 max="10"
@@ -114,10 +132,11 @@ export default function AnalysisSettings({
 
             <div className="setting-row">
               <div className="slider-header-flex">
-                <label>EVENT COOLDOWN INTERVAL:</label>
+                <label htmlFor="settings-event-cooldown">EVENT COOLDOWN INTERVAL:</label>
                 <span className="audio-readout">{settings.eventCooldownMs} ms</span>
               </div>
               <input
+                id="settings-event-cooldown"
                 type="range"
                 min="200"
                 max="2000"
@@ -129,7 +148,7 @@ export default function AnalysisSettings({
                 className="gold-slider"
               />
               <div className="slider-subtext">
-                Prevents one single clap or impact from generating duplicate alerts.
+                Prevents one sustained detection from generating duplicate alerts.
               </div>
             </div>
           </div>
@@ -140,7 +159,7 @@ export default function AnalysisSettings({
 
             <div className="setting-row">
               <div className="slider-header-flex">
-                <label>REFERENCE OFFSET:</label>
+                <label htmlFor="reference-offset">REFERENCE OFFSET:</label>
                 <span className="audio-readout">
                   {settings.referenceLevelDb > 0
                     ? `+${settings.referenceLevelDb}`
@@ -149,6 +168,7 @@ export default function AnalysisSettings({
                 </span>
               </div>
               <input
+                id="reference-offset"
                 type="range"
                 min="-20"
                 max="20"

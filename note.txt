@@ -1,0 +1,159 @@
+# Task: Create a Complete RoomTone Project Audit and Handoff Document
+
+Inspect the entire existing RoomTone codebase and create a Markdown document named `ROOMTONE_PROJECT_AUDIT.md` in the project root.
+
+**IMPORTANT: This is a documentation-only task. Do not modify application code, change existing files, install packages, remove files, or redesign anything. Only create the requested Markdown document.**
+
+## 1. Project Overview
+
+RoomTone is intended to be an offline-capable, real-time environmental audio analyzer and soundscape visualizer.
+
+Its goal is not merely to display a moving waveform. It should help users observe, analyze, and understand the sounds around them through live audio measurements, visualizations, sound-event detection, and scan history.
+
+The intended technical direction is:
+- React, TypeScript, and Vite.
+- Web Audio API for local microphone input and audio analysis.
+- Canvas for real-time visualizations where appropriate.
+- Pure CSS for styling. Do not introduce Tailwind CSS.
+- Progressive Web App functionality where supported, with offline app access.
+- IndexedDB for persistent scan history when implemented.
+- Local processing as the default, without requiring an internet connection for core functionality.
+
+These are intended design goals, not claims about what is already implemented. Verify every existing feature against the codebase.
+
+## 2. Audit the Existing Codebase
+
+Inspect the project thoroughly, including:
+- `package.json`, dependencies, scripts, and build configuration.
+- The complete source folder structure.
+- React components, hooks, utilities, and TypeScript types.
+- Audio capture, microphone permissions, device selection, and audio processing.
+- Waveform rendering, Canvas drawing, animation loops, and cleanup.
+- RMS measurements, peak detection, frequency analysis, and any other audio metrics.
+- Start, stop, pause, and reset behavior, if present.
+- Diagnostics logging and error handling.
+- CSS, responsiveness, layout, colors, typography, and visual hierarchy.
+- PWA manifest, service worker, caching, and offline behavior.
+- IndexedDB or other storage mechanisms.
+- Existing documentation, tests, known issues, and unfinished features.
+
+Read the actual implementation rather than inferring functionality from component names or the user interface.
+
+## 3. Document What Actually Works
+
+For each feature, classify it as:
+- **Implemented and verified**
+- **Implemented but needs testing**
+- **Partially implemented**
+- **Not implemented**
+- **Broken or problematic**
+
+Explain the evidence behind each classification. Do not claim that a feature works merely because its code exists.
+
+If you can safely run existing checks without modifying project files, inspect the available build, type-check, and test results. Do not install missing dependencies or make changes just to get checks running.
+
+If something cannot be verified, say so explicitly.
+
+## 4. Explain the Architecture
+
+Document:
+- The actual folder and file structure.
+- The purpose of each important file.
+- How the application starts and how its components interact.
+- How microphone audio reaches the analysis pipeline.
+- How audio data reaches the visualizations.
+- How component state, hooks, and browser APIs are managed.
+- How resources such as microphone streams, AudioContexts, animation frames, and event listeners are cleaned up.
+- How errors and unsupported browser features are handled.
+- How data is stored, if applicable.
+
+Include exact file paths and relevant function, component, or hook names. Keep explanations concise but technically useful.
+
+## 5. Identify Bugs and Technical Risks
+
+Look for concrete problems, particularly:
+- Incorrect or misleading audio measurements.
+- Unreliable microphone device selection.
+- AudioContext lifecycle or microphone permission problems.
+- Memory leaks and unnecessary rendering.
+- Canvas scaling, animation performance, and cleanup problems.
+- State synchronization issues.
+- Unhandled errors and misleading diagnostics.
+- Overlapping elements, spacing problems, and responsive layout issues.
+- Accessibility and keyboard navigation problems.
+- PWA installation, caching, and offline failures.
+- Browser compatibility issues.
+
+For each identified issue, include its severity, evidence, affected files, likely cause, and recommended fix.
+
+Distinguish confirmed bugs from potential risks.
+
+## 6. Assess RoomTone Against Its Intended Final Product
+
+Evaluate the current app against these potential capabilities:
+
+- Real-time waveform visualization.
+- Frequency spectrum analysis covering bass, midrange, and treble.
+- Current RMS and peak measurements.
+- Clear and honestly labelled sound-level indicators.
+- Detection of sudden sound events, such as knocks, claps, or impacts.
+- Identification of meaningful changes in ambient sound.
+- Useful scan status and timestamps.
+- Optional soundscape history and saved scan sessions.
+- Diagnostics that communicate real application state.
+- Responsive desktop and mobile layouts.
+- Installability and offline operation.
+- Graceful recovery from microphone errors and device changes.
+
+For each capability, state its current status, prerequisites, implementation requirements, and whether it belongs in the essential first release or a later optional extension.
+
+Do not assume that microphone analysis alone can reliably identify every real-world sound. Highlight which features require additional algorithms, testing, or machine-learning models.
+
+## 7. Record the Existing Design
+
+Describe the current interface, referring to the actual implementation and the existing black-and-amber visual identity.
+
+Identify:
+- What should be preserved.
+- What needs refinement.
+- Any layout conflicts.
+- Which information deserves the most visual prominence.
+- How the analyzer, measurements, controls, and diagnostics should be organized.
+
+Do not redesign the interface or modify any visual assets.
+
+## 8. Recommend a Practical Implementation Plan
+
+Create a prioritized roadmap with:
+1. Critical fixes and reliability.
+2. Core audio-analysis functionality.
+3. Main visualization improvements.
+4. Scan controls and useful metrics.
+5. Offline support and data persistence.
+6. Responsive layout, accessibility, and polish.
+7. Testing, build verification, and release readiness.
+
+For each item, state the expected outcome, dependencies, relevant files, and measurable acceptance criteria.
+
+Prefer extending and improving the existing architecture over rewriting working components without a clear technical reason.
+
+Do not add unnecessary dependencies or features simply because they sound impressive.
+
+## 9. Record Constraints and Unresolved Decisions
+
+Clearly list:
+- Existing technical constraints.
+- Dependencies on browser support or microphone permissions.
+- Features that require calibration or external models.
+- Decisions that cannot be made reliably from the codebase alone.
+- Any assumptions that would need confirmation before implementation.
+
+## 10. Final Document Requirements
+
+Organize the report with a table of contents and useful headings.
+
+Include an executive summary, implementation-status table, architecture overview, file map, bug list, prioritized roadmap, and final acceptance checklist.
+
+Be specific to this repository. Avoid generic descriptions that could apply to any React application.
+
+**Final instruction:** Create only `ROOMTONE_PROJECT_AUDIT.md`. Do not implement the roadmap, modify existing code, generate replacement components, or begin the final redesign. Report the document's location and any checks you were unable to perform.

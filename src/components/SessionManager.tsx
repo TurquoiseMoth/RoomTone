@@ -1,18 +1,24 @@
-import { useState, useEffect, useCallback } from 'react'
-import type { SavedSession } from '../types/audio'
+import { useState, useEffect, useCallback, useMemo } from 'react'
+import type { FormEvent } from 'react'
+import type { SavedSession, SessionSummary } from '../types/audio'
 import {
-  getAllSessionsFromDB,
+  getAllSessions,
   deleteSessionFromDB,
   saveSessionToDB,
-  exportSessionToCSV,
-  exportSessionToJSON,
+  exportSessionAsCSV,
+  exportSessionAsJSON,
   exportSessionAudio,
   getStorageEstimate,
+  formatBytes,
 } from '../lib/storage'
 import Icon from './Icon'
+import { useDialogFocus } from '../hooks/useDialogFocus'
+import { normalizeSessionSummary } from '../lib/session'
 
 interface SessionManagerProps {
   isRecordingSession: boolean
+  isListening: boolean
+  rawAudioSupported: boolean
   sessionDurationSec: number
   sessionName: string
   onStartRecording: (name: string, recordAudio: boolean) => void
@@ -20,8 +26,22 @@ interface SessionManagerProps {
   onSetSessionName: (name: string) => void
 }
 
+function getSummary(session: SavedSession): SessionSummary {
+  return normalizeSessionSummary(session.metricsSummary, session.timeline.length)
+}
+
+function sessionEnd(session: SavedSession): number {
+  return session.endedAt ?? session.createdAt + session.durationSeconds * 1000
+}
+
+type SessionDialog =
+  | { kind: 'rename'; session: SavedSession }
+  | { kind: 'delete'; session: SavedSession }
+
 export default function SessionManager({
   isRecordingSession,
+  isListening,
+  rawAudioSupported,
   sessionDurationSec,
   sessionName,
   onStartRecording,
@@ -30,10 +50,16 @@ export default function SessionManager({
 }: SessionManagerProps) {
   const [sessions, setSessions] = useState<SavedSession[]>([])
   const [recordRawAudio, setRecordRawAudio] = useState(false)
-  const [storageInfo, setStorageInfo] = useState<{ usageMb: number; quotaMb: number }>({
-    usageMb: 0,
-    quotaMb: 0,
-  })
+  const [storageInfo, setStorageInfo] = useState<{ usage: number; quota: number } | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [sessionDialog, setSessionDialog] = useState<SessionDialog | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [renameError, setRenameError] = useState<string | null>(null)
+  const closeSessionDialog = useCallback(() => setSessionDialog(null), [])
+  const sessionDialogRef = useDialogFocus<HTMLDivElement>(
+    sessionDialog !== null,
+    closeSessionDialog
+  )
 
   // Selected session for timeline inspection
   const [inspectingSession, setInspectingSession] = useState<SavedSession | null>(null)
@@ -43,15 +69,16 @@ export default function SessionManager({
   const [compareA, setCompareA] = useState<SavedSession | null>(null)
   const [compareB, setCompareB] = useState<SavedSession | null>(null)
   const [isComparing, setIsComparing] = useState(false)
+  const closeComparison = useCallback(() => setIsComparing(false), [])
+  const comparisonDialogRef = useDialogFocus<HTMLDivElement>(isComparing, closeComparison)
 
   const reloadSessions = useCallback(async () => {
     try {
-      const list = await getAllSessionsFromDB()
+      const list = await getAllSessions()
       setSessions(list)
-      const st = await getStorageEstimate()
-      setStorageInfo(st)
-    } catch {
-      // Quiet fallback
+      setStorageInfo(await getStorageEstimate())
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'Saved sessions could not be loaded.')
     }
   }, [])
 
@@ -59,44 +86,105 @@ export default function SessionManager({
     let mounted = true
     const load = async () => {
       try {
-        const list = await getAllSessionsFromDB()
+        const list = await getAllSessions()
         if (mounted) setSessions(list)
-        const st = await getStorageEstimate()
-        if (mounted) setStorageInfo(st)
-      } catch {
-        // Quiet fallback
+        const estimate = await getStorageEstimate()
+        if (mounted) setStorageInfo(estimate)
+      } catch (error) {
+        if (mounted) {
+          setActionError(
+            error instanceof Error ? error.message : 'Saved sessions could not be loaded.'
+          )
+        }
       }
     }
     void load()
+    const handleSessionSaved = () => {
+      void load()
+    }
+    window.addEventListener('roomtone:session-saved', handleSessionSaved)
     return () => {
       mounted = false
+      window.removeEventListener('roomtone:session-saved', handleSessionSaved)
     }
   }, [])
 
-  const handleStop = async () => {
-    await onStopRecording()
-    await reloadSessions()
-  }
 
-  const handleDelete = async (id: string) => {
-    if (confirm('Delete this saved session from local storage?')) {
-      await deleteSessionFromDB(id)
-      if (inspectingSession?.id === id) setInspectingSession(null)
-      if (compareA?.id === id) setCompareA(null)
-      if (compareB?.id === id) setCompareB(null)
+  const handleStop = async () => {
+    setActionError(null)
+    try {
+      await onStopRecording()
       await reloadSessions()
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'The session could not be stopped.')
     }
   }
 
-  const handleRename = async (session: SavedSession) => {
-    const newName = prompt('Enter new session name:', session.name)
-    if (newName && newName.trim()) {
-      const updated = { ...session, name: newName.trim() }
+  const handleDelete = async (session: SavedSession) => {
+    setActionError(null)
+    try {
+      await deleteSessionFromDB(session.id)
+      if (inspectingSession?.id === session.id) setInspectingSession(null)
+      if (compareA?.id === session.id) setCompareA(null)
+      if (compareB?.id === session.id) setCompareB(null)
+      await reloadSessions()
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'The session could not be deleted.')
+    }
+  }
+
+  const handleRename = async (session: SavedSession, name: string) => {
+    setActionError(null)
+    try {
+      const updated = { ...session, name }
       await saveSessionToDB(updated)
       await reloadSessions()
       if (inspectingSession?.id === session.id) setInspectingSession(updated)
+      if (compareA?.id === session.id) setCompareA(updated)
+      if (compareB?.id === session.id) setCompareB(updated)
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'The session could not be renamed.')
     }
   }
+
+  const openSessionDialog = (dialog: SessionDialog) => {
+    setActionError(null)
+    setRenameError(null)
+    if (dialog.kind === 'rename') setRenameDraft(dialog.session.name)
+    setSessionDialog(dialog)
+  }
+
+  const handleSessionDialogSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!sessionDialog) return
+    if (sessionDialog.kind === 'delete') {
+      closeSessionDialog()
+      void handleDelete(sessionDialog.session)
+      return
+    }
+    const name = renameDraft.trim()
+    if (!name) {
+      setRenameError('Enter a session name before saving.')
+      return
+    }
+    closeSessionDialog()
+    void handleRename(sessionDialog.session, name)
+  }
+
+  const handleExport = (session: SavedSession, format: 'csv' | 'json' | 'audio') => {
+    setActionError(null)
+    try {
+      if (format === 'csv') exportSessionAsCSV(session)
+      else if (format === 'json') exportSessionAsJSON(session)
+      else exportSessionAudio(session)
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'The export could not be created.')
+    }
+  }
+
+  const inspectingSummary = inspectingSession ? getSummary(inspectingSession) : null
+  const compareASummary = useMemo(() => (compareA ? getSummary(compareA) : null), [compareA])
+  const compareBSummary = useMemo(() => (compareB ? getSummary(compareB) : null), [compareB])
 
   // Effective duration must reflect the actual timeline even if durationSeconds is stale/0
   const timelineEndSec =
@@ -110,14 +198,18 @@ export default function SessionManager({
   )
 
   // Current timeline point during scrubber replay (nearest sample to the cursor)
-  const currentReplayPoint = inspectingSession?.timeline.length
-    ? inspectingSession.timeline.reduce((closest, p) =>
-        Math.abs(p.timeOffsetSec - replayTimeOffset) <
-        Math.abs(closest.timeOffsetSec - replayTimeOffset)
-          ? p
-          : closest
-      )
-    : undefined
+  const currentReplayPoint = useMemo(
+    () =>
+      inspectingSession?.timeline.length
+        ? inspectingSession.timeline.reduce((closest, point) =>
+            Math.abs(point.timeOffsetSec - replayTimeOffset) <
+            Math.abs(closest.timeOffsetSec - replayTimeOffset)
+              ? point
+              : closest
+          )
+        : undefined,
+    [inspectingSession, replayTimeOffset]
+  )
 
   return (
     <div className="analyzer-panel sessions-panel">
@@ -133,6 +225,7 @@ export default function SessionManager({
             className="gold-input"
             style={{ width: '170px', padding: '3px 8px', fontSize: '10px' }}
             value={sessionName}
+            aria-label="Session name"
             onChange={(e) => onSetSessionName(e.target.value)}
             disabled={isRecordingSession}
             placeholder="Session name (e.g. Studio Desk)"
@@ -147,24 +240,46 @@ export default function SessionManager({
           ) : (
             <button
               className="mini-btn action-btn active"
-              onClick={() => onStartRecording(sessionName, recordRawAudio)}
+              onClick={() => onStartRecording(sessionName, recordRawAudio && rawAudioSupported)}
+              disabled={!isListening}
+              title={
+                isListening
+                  ? 'Start a timed acoustic session'
+                  : 'Start microphone capture before recording a session'
+              }
             >
               <Icon name="record" className="btn-icon" />
               START RECORDING SESSION
             </button>
           )}
 
-          <label className="checkbox-label" title="Record microphone audio as WebM in addition to metrics">
+          <label
+            className="checkbox-label"
+            title={
+              rawAudioSupported
+                ? 'Record microphone audio as WebM in addition to metrics'
+                : 'Raw audio recording is unavailable in this browser'
+            }
+          >
             <input
               type="checkbox"
-              checked={recordRawAudio}
+              checked={recordRawAudio && rawAudioSupported}
               onChange={(e) => setRecordRawAudio(e.target.checked)}
-              disabled={isRecordingSession}
+              disabled={isRecordingSession || !rawAudioSupported}
             />
-            <span>Raw Audio</span>
+            <span>Raw Audio{rawAudioSupported ? '' : ' (unsupported)'}</span>
           </label>
         </div>
       </div>
+
+      {actionError && (
+        <div className="inline-error" role="alert">
+          <span>{actionError}</span>
+          <button className="text-link-btn" onClick={() => setActionError(null)}>
+            DISMISS
+          </button>
+        </div>
+      )}
 
       <div className="sessions-layout-grid">
         {/* Left Column: Sessions List */}
@@ -172,7 +287,10 @@ export default function SessionManager({
           <div className="card-header flex-between">
             <span>SAVED SESSIONS ({sessions.length})</span>
             <span className="storage-badge">
-              Storage: {storageInfo.usageMb} MB
+              Storage: {storageInfo ? formatBytes(storageInfo.usage) : 'unavailable'}
+              {storageInfo && storageInfo.quota > 0
+                ? ` / ${formatBytes(storageInfo.quota)}`
+                : ''}
             </span>
           </div>
 
@@ -201,27 +319,53 @@ export default function SessionManager({
                   <div className="session-stats-summary audio-readout">
                     <span>{sess.durationSeconds.toFixed(1)}s</span>
                     <span>•</span>
-                    <span>AVG: {sess.metricsSummary.avgDbfs} dBFS</span>
+                    <span>Leq: {getSummary(sess).leqDbfs.toFixed(1)} dBFS</span>
                     <span>•</span>
                     <span>EVENTS: {sess.events.length}</span>
                   </div>
 
                   <div className="session-actions-row" onClick={(e) => e.stopPropagation()}>
-                    <button className="text-link-btn" onClick={() => exportSessionToCSV(sess)}>
+                    <button
+                      className="text-link-btn"
+                      aria-pressed={inspectingSession?.id === sess.id}
+                      title="Inspect this session's timeline"
+                      onClick={() => {
+                        setInspectingSession(sess)
+                        setReplayTimeOffset(0)
+                      }}
+                    >
+                      INSPECT
+                    </button>
+                    <button
+                      className="text-link-btn"
+                      onClick={() => handleExport(sess, 'csv')}
+                    >
                       CSV
                     </button>
-                    <button className="text-link-btn" onClick={() => exportSessionToJSON(sess)}>
+                    <button
+                      className="text-link-btn"
+                      onClick={() => handleExport(sess, 'json')}
+                    >
                       JSON
                     </button>
                     {sess.hasAudioRecording && (
-                      <button className="text-link-btn" onClick={() => exportSessionAudio(sess)}>
+                      <button
+                        className="text-link-btn"
+                        onClick={() => handleExport(sess, 'audio')}
+                      >
                         AUDIO
                       </button>
                     )}
-                    <button className="text-link-btn" onClick={() => handleRename(sess)}>
+                    <button
+                      className="text-link-btn"
+                      onClick={() => openSessionDialog({ kind: 'rename', session: sess })}
+                    >
                       RENAME
                     </button>
-                    <button className="text-link-btn delete-btn" onClick={() => handleDelete(sess.id)}>
+                    <button
+                      className="text-link-btn delete-btn"
+                      onClick={() => openSessionDialog({ kind: 'delete', session: sess })}
+                    >
                       DEL
                     </button>
                   </div>
@@ -239,8 +383,21 @@ export default function SessionManager({
                 <div>
                   <h3>{inspectingSession.name}</h3>
                   <div className="inspector-subtitle audio-readout">
-                    Device: {inspectingSession.deviceLabel} • {inspectingSession.sampleRate} Hz • FFT {inspectingSession.fftSize}
+                    Device: {inspectingSession.deviceLabel} • {inspectingSession.sampleRate} Hz • FFT{' '}
+                    {inspectingSession.fftSize}
                   </div>
+                  <div className="inspector-subtitle audio-readout">
+                    Started: {new Date(inspectingSession.createdAt).toLocaleString()} • Ended:{' '}
+                    {new Date(sessionEnd(inspectingSession)).toLocaleString()} • Captured:{' '}
+                    {effectiveDurationSec.toFixed(1)}s
+                  </div>
+                  {inspectingSummary && (
+                    <div className="inspector-subtitle audio-readout">
+                      Leq: {inspectingSummary.leqDbfs.toFixed(1)} dBFS • P10 noise floor:{' '}
+                      {inspectingSummary.noiseFloorDbfs.toFixed(1)} dBFS • Samples:{' '}
+                      {inspectingSummary.sampleCount}
+                    </div>
+                  )}
                 </div>
 
                 <div className="inspector-buttons">
@@ -248,6 +405,9 @@ export default function SessionManager({
                     className="mini-btn action-btn"
                     onClick={() => {
                       setCompareA(inspectingSession)
+                      setCompareB((previous) =>
+                        previous?.id === inspectingSession.id ? null : previous
+                      )
                       setIsComparing(true)
                     }}
                   >
@@ -259,7 +419,7 @@ export default function SessionManager({
               {/* Timeline Scrubber */}
               <div className="timeline-scrubber-box">
                 <div className="scrubber-header">
-                  <span>TIMELINE REPLAY</span>
+                  <span>TIMELINE INSPECTION</span>
                   <span className="audio-readout">
                     {replayTimeOffset.toFixed(2)}s / {effectiveDurationSec.toFixed(1)}s
                   </span>
@@ -271,6 +431,7 @@ export default function SessionManager({
                   max={effectiveDurationSec}
                   step="0.25"
                   value={replayTimeOffset}
+                  aria-label="Session timeline replay position"
                   onChange={(e) => setReplayTimeOffset(Number(e.target.value))}
                   className="timeline-slider"
                 />
@@ -303,7 +464,11 @@ export default function SessionManager({
                   ) : (
                     inspectingSession.events.map((ev) => (
                       <div key={ev.id} className="event-table-row">
-                        <span className="audio-readout">{ev.timestampFormatted}</span>
+                        <span className="audio-readout">
+                          {ev.timeOffsetSec !== undefined
+                            ? `+${ev.timeOffsetSec.toFixed(1)}s`
+                            : ev.timestampFormatted}
+                        </span>
                         <span className="badge-pill">{ev.type}</span>
                         <strong>{ev.label}</strong>
                         <span className="audio-readout">{ev.peakDbfs} dBFS</span>
@@ -315,7 +480,7 @@ export default function SessionManager({
             </div>
           ) : (
             <div className="inspector-placeholder">
-              Select a saved session from the list on the left to replay its acoustic timeline, inspect detected events, or export to CSV / JSON.
+              Select a saved session from the list on the left to inspect its acoustic timeline, inspect detected events, or export to CSV / JSON.
             </div>
           )}
         </div>
@@ -323,14 +488,23 @@ export default function SessionManager({
 
       {/* Comparison Modal */}
       {isComparing && (
-        <div className="modal-overlay" onClick={() => setIsComparing(false)}>
-          <div className="modal-window comparison-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-overlay" onClick={closeComparison}>
+          <div
+            ref={comparisonDialogRef}
+            className="modal-window comparison-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="comparison-modal-title"
+            tabIndex={-1}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="modal-header">
-              <span>COMPARE SESSIONS</span>
+              <span id="comparison-modal-title">COMPARE SESSIONS</span>
               <button
                 className="modal-close-btn"
-                onClick={() => setIsComparing(false)}
+                onClick={closeComparison}
                 title="Close comparison"
+                aria-label="Close comparison dialog"
               >
                 <Icon name="close" size={16} />
               </button>
@@ -340,12 +514,14 @@ export default function SessionManager({
               {/* Session A */}
               <div className="comparison-column">
                 <div className="comp-select-row">
-                  <label>SESSION A:</label>
+                  <label htmlFor="compare-session-a">SESSION A:</label>
                   <select
+                    id="compare-session-a"
                     className="gold-select"
                     value={compareA?.id || ''}
                     onChange={(e) => setCompareA(sessions.find((s) => s.id === e.target.value) || null)}
                   >
+                    <option value="">Select session...</option>
                     {sessions.map((s) => (
                       <option key={s.id} value={s.id}>
                         {s.name} ({new Date(s.createdAt).toLocaleDateString()})
@@ -354,14 +530,14 @@ export default function SessionManager({
                   </select>
                 </div>
 
-                {compareA && (
+                {compareA && compareASummary && (
                   <div className="comp-stats-card">
                     <div><strong>DURATION:</strong> {compareA.durationSeconds.toFixed(1)}s</div>
-                    <div><strong>AVG LEVEL:</strong> {compareA.metricsSummary.avgDbfs} dBFS</div>
-                    <div><strong>MIN LEVEL:</strong> {compareA.metricsSummary.minDbfs} dBFS</div>
-                    <div><strong>MAX LEVEL:</strong> {compareA.metricsSummary.maxDbfs} dBFS</div>
-                    <div><strong>NOISE FLOOR:</strong> {compareA.metricsSummary.noiseFloorDbfs} dBFS</div>
-                    <div><strong>CENTROID:</strong> {compareA.metricsSummary.spectralCentroidHz} Hz</div>
+                    <div><strong>Leq LEVEL:</strong> {compareASummary.leqDbfs.toFixed(1)} dBFS</div>
+                    <div><strong>MIN LEVEL:</strong> {compareASummary.minDbfs.toFixed(1)} dBFS</div>
+                    <div><strong>MAX LEVEL:</strong> {compareASummary.maxDbfs.toFixed(1)} dBFS</div>
+                    <div><strong>P10 NOISE FLOOR:</strong> {compareASummary.noiseFloorDbfs.toFixed(1)} dBFS</div>
+                    <div><strong>CENTROID:</strong> {Math.round(compareASummary.spectralCentroidHz)} Hz</div>
                     <div><strong>EVENTS:</strong> {compareA.events.length}</div>
                   </div>
                 )}
@@ -370,8 +546,9 @@ export default function SessionManager({
               {/* Session B */}
               <div className="comparison-column">
                 <div className="comp-select-row">
-                  <label>SESSION B:</label>
+                  <label htmlFor="compare-session-b">SESSION B:</label>
                   <select
+                    id="compare-session-b"
                     className="gold-select"
                     value={compareB?.id || ''}
                     onChange={(e) => setCompareB(sessions.find((s) => s.id === e.target.value) || null)}
@@ -385,14 +562,14 @@ export default function SessionManager({
                   </select>
                 </div>
 
-                {compareB && (
+                {compareB && compareBSummary && (
                   <div className="comp-stats-card">
                     <div><strong>DURATION:</strong> {compareB.durationSeconds.toFixed(1)}s</div>
-                    <div><strong>AVG LEVEL:</strong> {compareB.metricsSummary.avgDbfs} dBFS</div>
-                    <div><strong>MIN LEVEL:</strong> {compareB.metricsSummary.minDbfs} dBFS</div>
-                    <div><strong>MAX LEVEL:</strong> {compareB.metricsSummary.maxDbfs} dBFS</div>
-                    <div><strong>NOISE FLOOR:</strong> {compareB.metricsSummary.noiseFloorDbfs} dBFS</div>
-                    <div><strong>CENTROID:</strong> {compareB.metricsSummary.spectralCentroidHz} Hz</div>
+                    <div><strong>Leq LEVEL:</strong> {compareBSummary.leqDbfs.toFixed(1)} dBFS</div>
+                    <div><strong>MIN LEVEL:</strong> {compareBSummary.minDbfs.toFixed(1)} dBFS</div>
+                    <div><strong>MAX LEVEL:</strong> {compareBSummary.maxDbfs.toFixed(1)} dBFS</div>
+                    <div><strong>P10 NOISE FLOOR:</strong> {compareBSummary.noiseFloorDbfs.toFixed(1)} dBFS</div>
+                    <div><strong>CENTROID:</strong> {Math.round(compareBSummary.spectralCentroidHz)} Hz</div>
                     <div><strong>EVENTS:</strong> {compareB.events.length}</div>
                   </div>
                 )}
@@ -400,19 +577,93 @@ export default function SessionManager({
             </div>
 
             {/* Delta summary */}
-            {compareA && compareB && (
+            {compareA && compareB && compareASummary && compareBSummary && (
               <div className="comp-delta-summary">
                 <strong>ACOUSTIC DELTA:</strong>{' '}
-                Session B average level is{' '}
+                Session B Leq is{' '}
                 <span className="text-gold audio-readout">
-                  {(compareB.metricsSummary.avgDbfs - compareA.metricsSummary.avgDbfs).toFixed(1)} dB
+                  {(compareBSummary.leqDbfs - compareASummary.leqDbfs).toFixed(1)} dB
                 </span>{' '}
                 relative to Session A. Centroid shift:{' '}
                 <span className="text-gold audio-readout">
-                  {compareB.metricsSummary.spectralCentroidHz - compareA.metricsSummary.spectralCentroidHz} Hz
+                  {Math.round(compareBSummary.spectralCentroidHz - compareASummary.spectralCentroidHz)} Hz
                 </span>.
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {sessionDialog && (
+        <div className="modal-overlay" onClick={closeSessionDialog}>
+          <div
+            ref={sessionDialogRef}
+            className="modal-window session-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="session-dialog-title"
+            tabIndex={-1}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="modal-header">
+              <span id="session-dialog-title">
+                {sessionDialog.kind === 'rename' ? 'RENAME SESSION' : 'DELETE SESSION'}
+              </span>
+              <button
+                className="modal-close-btn"
+                onClick={closeSessionDialog}
+                title="Close session action"
+                aria-label="Close session action dialog"
+              >
+                <Icon name="close" size={16} />
+              </button>
+            </div>
+
+            <form className="session-dialog-body" onSubmit={handleSessionDialogSubmit}>
+              {sessionDialog.kind === 'rename' ? (
+                <>
+                  <label className="session-dialog-label" htmlFor="session-rename-input">
+                    SESSION NAME
+                  </label>
+                  <input
+                    id="session-rename-input"
+                    className="gold-input"
+                    type="text"
+                    value={renameDraft}
+                    onChange={(event) => {
+                      setRenameDraft(event.target.value)
+                      setRenameError(null)
+                    }}
+                    maxLength={100}
+                    data-autofocus
+                  />
+                  {renameError && (
+                    <div className="inline-error" role="alert">
+                      <span>{renameError}</span>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <p className="session-dialog-copy">
+                  Delete <strong>{sessionDialog.session.name}</strong> from local storage? This
+                  cannot be undone.
+                </p>
+              )}
+
+              <div className="session-dialog-actions">
+                <button type="button" className="mini-btn action-btn" onClick={closeSessionDialog}>
+                  CANCEL
+                </button>
+                <button
+                  type="submit"
+                  className={`mini-btn action-btn ${
+                    sessionDialog.kind === 'delete' ? 'danger-action' : ''
+                  }`}
+                >
+                  {sessionDialog.kind === 'rename' ? 'SAVE NAME' : 'DELETE SESSION'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

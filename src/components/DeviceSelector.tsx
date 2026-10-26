@@ -79,6 +79,7 @@ export default function DeviceSelector({
           <select
             className="device-select"
             value={selectedDeviceId}
+            aria-label="Microphone input device"
             onChange={(e) => onSelectDevice(e.target.value)}
             title="Choose active audio capture hardware"
           >
@@ -99,6 +100,7 @@ export default function DeviceSelector({
               className="device-refresh-btn"
               onClick={onRefresh}
               title="Rescan connected audio devices"
+              aria-label="Rescan audio input devices"
             >
               <Icon name="refresh" size={14} />
             </button>
@@ -108,8 +110,13 @@ export default function DeviceSelector({
 
       {/* Engine Status & Quick Controls */}
       <div className="header-status-group">
-        <div className={`status-pill ${statusBadgeClass}`}>
-          <span className="status-dot" />
+        <div
+          className={`status-pill ${statusBadgeClass}`}
+          role="status"
+          aria-live="polite"
+          aria-label={`Audio engine status: ${statusLabel}`}
+        >
+          <span className="status-dot" aria-hidden="true" />
           <span>{statusLabel}</span>
         </div>
 
@@ -121,18 +128,33 @@ export default function DeviceSelector({
 
         {/* Quick Pause / Resume */}
         {status === 'active' && onPause && (
-          <button className="mini-btn action-btn" onClick={onPause} title="Pause audio stream">
+          <button
+            className="mini-btn action-btn"
+            onClick={onPause}
+            title="Pause audio stream"
+            aria-label="Pause audio capture"
+          >
             <Icon name="pause" className="btn-icon" /> PAUSE
           </button>
         )}
         {status === 'paused' && onResume && (
-          <button className="mini-btn action-btn" onClick={onResume} title="Resume audio stream">
+          <button
+            className="mini-btn action-btn"
+            onClick={onResume}
+            title="Resume audio stream"
+            aria-label="Resume audio capture"
+          >
             <Icon name="play" className="btn-icon" /> RESUME
           </button>
         )}
         {(status === 'active' || status === 'paused') && onStop && (
-          <button className="mini-btn mute-btn" onClick={onStop} title="Immediate mute & stop capture">
-            <Icon name="close" className="btn-icon" /> MUTE
+          <button
+            className="mini-btn mute-btn"
+            onClick={onStop}
+            title="Immediately stop capture and release the microphone"
+            aria-label="Stop audio capture"
+          >
+            <Icon name="close" className="btn-icon" /> STOP
           </button>
         )}
       </div>

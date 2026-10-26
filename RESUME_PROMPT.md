@@ -1,34 +1,66 @@
 # RoomTone — Resume Prompt
 
-Copy everything below this line into a fresh AI session to continue exactly where we left off.
+Copy everything below this line into a fresh session to continue from the verified release state.
 
 ---
 
-I'm building **RoomTone**, a room-ambient-sound monitor app in `C:\Users\Adin\Desktop\RoomTone` (Vite + React 19 + TypeScript). It will analyse the environment and recreate a 3d sound visualization as the final and best version.
+I am finishing **RoomTone**, a local acoustic room analyzer in `C:\Users\Adin\Desktop\RoomTone` (React 19 + TypeScript + Vite, pure CSS).
 
-## Project style
-- Black background `#070709`, gold accent `#D4AF37`, Bahnschrift font (set in `src/index.css`)
-- Full-screen fixed layout, absolute positioning
-- 4 regions: visualizer (center), sound meter (center-right), start button (bottom-center), messages log (bottom-right)
-- All regions styled in `src/App.css` with gold 1px borders
+## Current state
 
-## Completed so far
-1. **Layout skeleton** (`App.css` + `App.tsx`): `.viz-box`, `.meter-box`, `.start-btn`, `.messages-box` all positioned
-2. **Start button** (`components/AudioControls.tsx`): working START↔STOP toggle using `useState`
+The seven-priority implementation from `ROOMTONE_PROJECT_AUDIT.md` is implemented. Read `ROOMTONE_RELEASE_REPORT.md` first for the verification record, then `README.md` for product and measurement definitions.
 
-## Remaining steps (in order)
-3. **Messages log** — `components/MessagesLog.tsx`: a system-log panel (timestamped events like "mic started", "listening", errors). User types this.
-4. **Mic wiring** — `hooks/useAudioAnalyzer.ts` + `lib/audio.ts` + `types/audio.ts`: getUserMedia → AudioContext → AnalyserNode. AI types this.
-5. **Visualizer** — `components/Visualizer.tsx`: canvas frequency bars driven by AnalyserNode, animated with requestAnimationFrame. User types this (AI simplifies the math).
-6. **Sound meter** — `components/SoundMeter.tsx`: vertical RMS level meter. AI types this.
-7. **Wire together** — connect hook to App, pass analyser down to Visualizer + SoundMeter, feed log events to MessagesLog.
-8. **Test** — `npm run dev`, grant mic permission, verify everything reacts.
+Key architecture:
 
-## Teaching style (important — user is a beginner)
-- **Line-by-line coaching**: give the user one small code block at a time, explain each line in plain human words, wait for "done" before continuing
-- User types most of their own code; AI types the Web Audio / canvas-heavy parts
-- Test in the browser after every step
-- Keep explanations short and non-jargony
-- The user said: "yes, but not all the code so I learn something"
+- `src/App.tsx` owns view routing, header/nav, status notices, and panel composition.
+- `src/hooks/useAudioAnalyzer.ts` owns capture, sessions, baselines, event detection, device loss, cleanup, and persistence lifecycle.
+- `src/lib/audio.ts` owns `getUserMedia`, the `AudioContext`/`AnalyserNode` graph, the optional WebM `MediaRecorder`, and teardown.
+- `src/lib/dsp.ts` owns dBFS/byte mapping, RMS/sample peak, FFT metrics, energy Leq, event detection, and ambient-change detection.
+- `src/lib/session.ts` owns recording-scoped aggregation, timeline normalization, summary normalization, and sorting.
+- `src/lib/storage.ts` owns IndexedDB `roomtone_acoustic_db` v2, legacy migration, session/baseline CRUD, and JSON/CSV/audio export.
+- `src/components/SessionManager.tsx` owns saved-session inspection, comparison, accessible rename/delete dialogs, and exports.
+- `public/sw.js` is a template; `vite.config.ts` injects the real hashed build assets and a content-derived cache name after each production build.
+- `src/hooks/usePwaStatus.ts` owns install, offline, update detection, and update application.
+- `src/hooks/useDialogFocus.ts` owns dialog focus trapping, Escape, initial focus, and restoration.
 
-Start at Step 3 (Messages log). Ask the user if they're ready before diving in.
+Visual identity is preserved: black `#070709`, gold `#D4AF37`, Bahnschrift, dense technical panels, pure CSS. Production builds also receive a generated strict Content-Security-Policy meta tag.
+
+## Verification already run
+
+- `npx tsc -b --pretty false` — pass.
+- `npm run lint` — pass.
+- `npm test` — 4 files, 42 tests pass.
+- `npm run build` — pass; build-generated `dist/sw.js` contains the hashed JS/CSS precache manifest.
+- `npm run test:e2e` / `npx playwright test` — 8 tests pass with installed Google Chrome and fake media devices.
+- Browser coverage includes capture controls, FFT changes while active, session save/persistence/export/rename/delete, opt-in raw-audio export without JSON embedding, master-stop session saving, simulated permission denial and input disconnect, offline reload with hashed assets, and 390/768/1280/1440 px overflow checks in the active state.
+
+## Important constraints
+
+- Do not weaken TypeScript or ESLint, disable checks, or claim unexecuted checks passed.
+- Do not add Tailwind or redesign the black-and-gold identity.
+- Do not commit unless explicitly requested.
+- Keep core analysis local; no remote APIs, telemetry, or cloud storage.
+- Keep the root-path deployment assumption unless deployment requirements change.
+- Preserve the legacy IndexedDB name so existing saved sessions survive.
+- Measurement values are dBFS, not calibrated dB SPL. Sample peak is not true peak. Event labels are heuristics, not physical diagnosis.
+
+## Remaining real-world verification
+
+These were not tested here and must not be claimed as verified:
+
+- real microphone accuracy and device-specific gain/processing
+- dB SPL calibration
+- physical device disconnect/hot-swap (automated test dispatches a synthetic `ended` event)
+- screen-reader use
+- installed PWA lifecycle
+- iOS/iPadOS PWA behavior
+- cache replacement across two real deployments (build-hash behavior is implemented and inspected, not browser-tested end-to-end)
+- Firefox and Safari runtime behavior
+
+## Next steps if continuing
+
+1. Run the required checks again after any edit: `npx tsc -b --pretty false`, `npm run lint`, `npm test`, `npm run build`, `npm run test:e2e`.
+2. If changing the service worker, keep build-time asset injection and content-derived cache versioning intact; verify `dist/sw.js` contains no `__BUILD_HASH__` or `__PRECACHE_ASSETS__` placeholders.
+3. If changing session export, preserve CSV formula-injection protection and the BOM.
+4. If changing session controls, preserve accessible in-app rename/delete dialogs and the persistent recording badge.
+5. Do not describe simulated fake-microphone tests as real hardware validation.

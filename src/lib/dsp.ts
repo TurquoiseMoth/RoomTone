@@ -1,6 +1,6 @@
 /**
  * Pure DSP helpers: time/frequency-domain statistics, psychoacoustic metrics,
- * hum detection and sound-event classification.
+ * hum detection, sound-event detection and ambient-change detection.
  */
 
 import type {
@@ -11,15 +11,23 @@ import type {
   SignalHealth,
 } from '../types/audio'
 
+export const ANALYSER_MIN_DB = -100
+export const ANALYSER_MAX_DB = 0
+export const SILENCE_DBFS = -100
+
 // Standard Western 12-TET note names
 const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
+
+export function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value))
+}
 
 /**
  * Converts frequency in Hz to nearest musical note and cent deviation.
  * Formula: n = 12 * log2(f / 440) + 69 (MIDI note number)
  */
 export function frequencyToNote(freqHz: number): { noteName: string; centsOffset: number } {
-  if (freqHz < 16) return { noteName: '--', centsOffset: 0 }
+  if (!Number.isFinite(freqHz) || freqHz < 16) return { noteName: '--', centsOffset: 0 }
 
   const midi = 12 * (Math.log(freqHz / 440) / Math.LN2) + 69
   const roundedMidi = Math.round(midi)
@@ -41,19 +49,20 @@ export function computeRMS(samples: Float32Array): number {
   if (samples.length === 0) return 0
   let sumSquares = 0
   for (let i = 0; i < samples.length; i++) {
-    const s = samples[i]
+    const s = Number.isFinite(samples[i]) ? samples[i] : 0
     sumSquares += s * s
   }
   return Math.sqrt(sumSquares / samples.length)
 }
 
 /**
- * Computes True Peak absolute amplitude from time-domain samples (0.0 to 1.0+).
+ * Computes the sample peak (maximum absolute sample amplitude) from time-domain data.
+ * This is not an oversampled/true-peak measurement.
  */
 export function computePeak(samples: Float32Array): number {
   let peak = 0
   for (let i = 0; i < samples.length; i++) {
-    const abs = Math.abs(samples[i])
+    const abs = Math.abs(Number.isFinite(samples[i]) ? samples[i] : 0)
     if (abs > peak) peak = abs
   }
   return peak
@@ -64,9 +73,71 @@ export function computePeak(samples: Float32Array): number {
  * Digital Full Scale: 1.0 = 0 dBFS. Silence floors at -100 dBFS.
  */
 export function linearToDBFS(linear: number): number {
-  if (linear <= 0.00001) return -100
-  const db = 20 * Math.log10(linear)
-  return Math.max(-100, Math.min(0, db))
+  if (!Number.isFinite(linear) || linear <= 0.00001) return SILENCE_DBFS
+  return clamp(20 * Math.log10(linear), SILENCE_DBFS, ANALYSER_MAX_DB)
+}
+
+/**
+ * Converts dBFS to linear amplitude. The display floor is -100 dBFS.
+ */
+export function dbfsToLinear(dbfs: number): number {
+  if (!Number.isFinite(dbfs) || dbfs <= SILENCE_DBFS) return 0
+  return 10 ** (clamp(dbfs, SILENCE_DBFS, ANALYSER_MAX_DB) / 20)
+}
+
+/**
+ * Converts an AnalyserNode byte frequency value to dBFS using the analyser's
+ * configured min/max decibel range. Byte data is not linear amplitude.
+ */
+export function byteToDBFS(
+  byteValue: number,
+  minDecibels = ANALYSER_MIN_DB,
+  maxDecibels = ANALYSER_MAX_DB
+): number {
+  const byte = clamp(Number.isFinite(byteValue) ? byteValue : 0, 0, 255)
+  return minDecibels + (byte / 255) * (maxDecibels - minDecibels)
+}
+
+/**
+ * Converts dBFS to the equivalent AnalyserNode byte value.
+ */
+export function dbfsToByte(
+  dbfs: number,
+  minDecibels = ANALYSER_MIN_DB,
+  maxDecibels = ANALYSER_MAX_DB
+): number {
+  if (maxDecibels <= minDecibels) return 0
+  const normalized = (clamp(dbfs, minDecibels, maxDecibels) - minDecibels) /
+    (maxDecibels - minDecibels)
+  return Math.round(normalized * 255)
+}
+
+/**
+ * Energy-equivalent continuous level for a set of dBFS samples.
+ * Leq = 10 * log10(mean(10 ** (L_i / 10))).
+ */
+export function computeEnergyLeq(levels: readonly number[]): number {
+  if (levels.length === 0) return SILENCE_DBFS
+  let energySum = 0
+  let count = 0
+  for (const level of levels) {
+    if (!Number.isFinite(level)) continue
+    const safe = clamp(level, SILENCE_DBFS, ANALYSER_MAX_DB)
+    energySum += 10 ** (safe / 10)
+    count++
+  }
+  if (count === 0 || energySum <= 0) return SILENCE_DBFS
+  return clamp(10 * Math.log10(energySum / count), SILENCE_DBFS, ANALYSER_MAX_DB)
+}
+
+/**
+ * Returns a percentile from a numeric sample set (0..1). Invalid values are ignored.
+ */
+export function percentile(values: readonly number[], fraction: number): number {
+  const sorted = values.filter(Number.isFinite).sort((a, b) => a - b)
+  if (sorted.length === 0) return SILENCE_DBFS
+  const index = clamp(Math.floor((sorted.length - 1) * clamp(fraction, 0, 1)), 0, sorted.length - 1)
+  return sorted[index]
 }
 
 /**
@@ -81,85 +152,79 @@ export function assessSignalHealth(peakDbfs: number, rmsDbfs: number): SignalHea
 }
 
 /**
- * Finds the dominant frequency in the FFT spectrum using parabolic interpolation
- * to achieve sub-bin frequency accuracy.
+ * Finds the dominant frequency in float FFT data (already in dBFS) using
+ * parabolic interpolation for sub-bin accuracy.
  */
 export function findDominantFrequency(
-  fftData: Uint8Array,
+  fftData: Float32Array,
   sampleRate: number,
   fftSize: number
 ): DominantFrequencyInfo | null {
   const binCount = fftData.length
-  if (binCount === 0) return null
+  if (binCount === 0 || fftSize <= 0 || sampleRate <= 0) return null
 
-  // Ignore DC bin (bin 0) and ultra-low noise under ~20Hz
   const minBin = Math.max(1, Math.floor((20 * fftSize) / sampleRate))
-  let maxVal = -1
+  const maxBin = Math.min(binCount - 1, Math.floor((20000 * fftSize) / sampleRate))
+  let maxVal = -Infinity
   let peakBin = -1
 
-  for (let i = minBin; i < binCount; i++) {
+  for (let i = minBin; i <= maxBin; i++) {
     if (fftData[i] > maxVal) {
       maxVal = fftData[i]
       peakBin = i
     }
   }
 
-  // If energy is barely above noise floor, no dominant frequency
-  if (peakBin === -1 || maxVal < 15) return null
+  if (peakBin === -1 || !Number.isFinite(maxVal) || maxVal < -95) return null
 
-  // Sub-bin parabolic peak interpolation:
-  // p = 0.5 * (alpha - gamma) / (alpha - 2*beta + gamma)
   let exactBin = peakBin
-  if (peakBin > minBin && peakBin < binCount - 1) {
+  if (peakBin > minBin && peakBin < maxBin) {
     const alpha = fftData[peakBin - 1]
     const beta = fftData[peakBin]
     const gamma = fftData[peakBin + 1]
     const denom = alpha - 2 * beta + gamma
-    if (denom !== 0) {
+    if (Number.isFinite(denom) && Math.abs(denom) > 1e-9) {
       const delta = (0.5 * (alpha - gamma)) / denom
-      exactBin = peakBin + Math.max(-0.5, Math.min(0.5, delta))
+      exactBin = peakBin + clamp(delta, -0.5, 0.5)
     }
   }
 
   const freqHz = (exactBin * sampleRate) / fftSize
   const noteInfo = frequencyToNote(freqHz)
-  const magnitudeDb = linearToDBFS(maxVal / 255)
 
   return {
     frequencyHz: Math.round(freqHz * 10) / 10,
     noteName: noteInfo.noteName,
     centsOffset: noteInfo.centsOffset,
-    magnitudeDb,
+    magnitudeDb: Math.round(maxVal * 10) / 10,
   }
 }
 
 /**
- * Identifies the top N prominent local peaks in the frequency spectrum.
+ * Identifies the top N prominent local peaks in float FFT data (already in dBFS).
  */
 export function findTopPeaks(
-  fftData: Uint8Array,
+  fftData: Float32Array,
   sampleRate: number,
   fftSize: number,
   topN = 4
 ): SpectralPeak[] {
   const binCount = fftData.length
-  const minBin = Math.max(1, Math.floor((25 * fftSize) / sampleRate))
-  const maxBin = Math.floor((16000 * fftSize) / sampleRate)
+  if (binCount < 3 || fftSize <= 0 || sampleRate <= 0) return []
 
+  const minBin = Math.max(1, Math.floor((25 * fftSize) / sampleRate))
+  const maxBin = Math.min(binCount - 2, Math.floor((16000 * fftSize) / sampleRate))
   const candidates: { bin: number; val: number }[] = []
 
-  for (let i = minBin + 1; i < Math.min(binCount - 1, maxBin); i++) {
+  for (let i = minBin + 1; i <= maxBin; i++) {
     const val = fftData[i]
-    // Local peak condition: higher than immediate neighbors and above baseline
-    if (val > 25 && val > fftData[i - 1] && val > fftData[i + 1]) {
+    if (val > -85 && val > fftData[i - 1] && val > fftData[i + 1]) {
       candidates.push({ bin: i, val })
     }
   }
 
-  // Sort descending by magnitude
   candidates.sort((a, b) => b.val - a.val)
 
-  // Filter out peaks that are too close to each other (harmonic separation)
   const selected: SpectralPeak[] = []
   const minBinSeparation = Math.max(2, Math.floor(binCount / 64))
 
@@ -168,10 +233,9 @@ export function findTopPeaks(
       (s) => Math.abs((s.frequencyHz * fftSize) / sampleRate - cand.bin) < minBinSeparation
     )
     if (!isTooClose) {
-      const freqHz = Math.round(((cand.bin * sampleRate) / fftSize) * 10) / 10
       selected.push({
-        frequencyHz: freqHz,
-        magnitudeDb: linearToDBFS(cand.val / 255),
+        frequencyHz: Math.round(((cand.bin * sampleRate) / fftSize) * 10) / 10,
+        magnitudeDb: Math.round(cand.val * 10) / 10,
       })
       if (selected.length >= topN) break
     }
@@ -180,37 +244,39 @@ export function findTopPeaks(
   return selected
 }
 
+function dbToMagnitude(dbfs: number): number {
+  if (!Number.isFinite(dbfs) || dbfs <= SILENCE_DBFS) return 0
+  return 10 ** (clamp(dbfs, ANALYSER_MIN_DB + 1, ANALYSER_MAX_DB) / 20)
+}
+
 /**
  * Computes Spectral Centroid (the "center of gravity" of the spectrum in Hz).
- * Indicates the psychoacoustic brightness of ambient sound.
  */
 export function computeSpectralCentroid(
-  fftData: Uint8Array,
+  fftData: Float32Array,
   sampleRate: number,
   fftSize: number
 ): number {
   let weightedSum = 0
-  let totalEnergy = 0
+  let totalWeight = 0
 
   for (let i = 1; i < fftData.length; i++) {
-    const mag = fftData[i]
-    if (mag > 0) {
+    const magnitude = dbToMagnitude(fftData[i])
+    if (magnitude > 0) {
       const freq = (i * sampleRate) / fftSize
-      weightedSum += freq * mag
-      totalEnergy += mag
+      weightedSum += freq * magnitude
+      totalWeight += magnitude
     }
   }
 
-  return totalEnergy > 0 ? Math.round(weightedSum / totalEnergy) : 0
+  return totalWeight > 0 ? Math.round(weightedSum / totalWeight) : 0
 }
 
 /**
  * Computes Spectral Flatness (Wiener entropy).
- * Ratio of geometric mean to arithmetic mean.
- * 0.0 = pure discrete sinusoidal tone (e.g. hum or whistle)
- * 1.0 = completely flat white noise / turbulence
+ * 0.0 = tonal, 1.0 = broadband/flat noise. Reported as a heuristic.
  */
-export function computeSpectralFlatness(fftData: Uint8Array): number {
+export function computeSpectralFlatness(fftData: Float32Array): number {
   const n = fftData.length
   if (n === 0) return 0
 
@@ -219,53 +285,54 @@ export function computeSpectralFlatness(fftData: Uint8Array): number {
   let count = 0
 
   for (let i = 1; i < n; i++) {
-    const val = fftData[i] / 255 + 1e-6 // Avoid log(0)
-    sum += val
-    logSum += Math.log(val)
+    const magnitude = dbToMagnitude(fftData[i])
+    if (magnitude <= 1e-7) continue
+    const value = magnitude + 1e-9
+    sum += value
+    logSum += Math.log(value)
     count++
   }
 
-  if (count === 0 || sum === 0) return 0
+  if (count === 0 || sum <= 0) return 0
 
   const arithmeticMean = sum / count
   const geometricMean = Math.exp(logSum / count)
-
   const flatness = geometricMean / arithmeticMean
-  return Math.max(0, Math.min(1, Math.round(flatness * 1000) / 1000))
+
+  return clamp(Math.round(flatness * 1000) / 1000, 0, 1)
 }
 
 /**
  * Computes Spectral Bandwidth (variance of frequencies around the centroid).
  */
 export function computeSpectralBandwidth(
-  fftData: Uint8Array,
+  fftData: Float32Array,
   centroidHz: number,
   sampleRate: number,
   fftSize: number
 ): number {
   let weightedVariance = 0
-  let totalEnergy = 0
+  let totalWeight = 0
 
   for (let i = 1; i < fftData.length; i++) {
-    const mag = fftData[i]
-    if (mag > 0) {
+    const magnitude = dbToMagnitude(fftData[i])
+    if (magnitude > 0) {
       const freq = (i * sampleRate) / fftSize
       const diff = freq - centroidHz
-      weightedVariance += diff * diff * mag
-      totalEnergy += mag
+      weightedVariance += diff * diff * magnitude
+      totalWeight += magnitude
     }
   }
 
-  return totalEnergy > 0 ? Math.round(Math.sqrt(weightedVariance / totalEnergy)) : 0
+  return totalWeight > 0 ? Math.round(Math.sqrt(weightedVariance / totalWeight)) : 0
 }
 
 /**
  * Computes Low-to-High frequency energy ratio.
- * Low: 20 Hz to 500 Hz (room rumble, HVAC, traffic)
- * High: 2000 Hz to 16000 Hz (hiss, speech sibilance, air friction)
+ * Low: 20 Hz to 500 Hz; High: 2000 Hz to the displayed Nyquist limit.
  */
 export function computeLowHighRatio(
-  fftData: Uint8Array,
+  fftData: Float32Array,
   sampleRate: number,
   fftSize: number
 ): number {
@@ -274,37 +341,41 @@ export function computeLowHighRatio(
 
   let lowEnergy = 0
   for (let i = 1; i < Math.min(fftData.length, lowEndBin); i++) {
-    lowEnergy += fftData[i]
+    if (Number.isFinite(fftData[i]) && fftData[i] > -90) {
+      lowEnergy += 10 ** (clamp(fftData[i], SILENCE_DBFS, ANALYSER_MAX_DB) / 10)
+    }
   }
 
   let highEnergy = 0
-  for (let i = highStartBin; i < fftData.length; i++) {
-    highEnergy += fftData[i]
+  const highEndBin = Math.min(fftData.length, Math.floor((16000 * fftSize) / sampleRate))
+  for (let i = highStartBin; i < highEndBin; i++) {
+    if (Number.isFinite(fftData[i]) && fftData[i] > -90) {
+      highEnergy += 10 ** (clamp(fftData[i], SILENCE_DBFS, ANALYSER_MAX_DB) / 10)
+    }
   }
 
-  if (highEnergy === 0) return lowEnergy > 0 ? 10 : 1
-  const ratio = lowEnergy / highEnergy
-  return Math.round(ratio * 10) / 10
+  if (lowEnergy === 0 && highEnergy === 0) return 1
+  if (highEnergy === 0) return 10
+  return Math.round(clamp(lowEnergy / highEnergy, 0, 99) * 10) / 10
 }
 
 /**
- * Detects persistent background hums such as 50Hz (EU/UK/Asia) or 60Hz (US/Americas)
- * mains electricity resonance, 100Hz/120Hz rectifier hum, or constant 80Hz fan noise.
+ * Detects persistent background hums such as 50/60 Hz mains, 100/120 Hz
+ * rectifier hum, or an 80 Hz fan tone. This is a heuristic, not a diagnosis.
  */
 export function detectStableHum(
-  fftData: Uint8Array,
+  fftData: Float32Array,
   sampleRate: number,
   fftSize: number
 ): number | null {
-  const humCandidates = [50, 60, 100, 120]
+  const humCandidates = [50, 60, 80, 100, 120]
 
   for (const targetHz of humCandidates) {
     const centerBin = Math.round((targetHz * fftSize) / sampleRate)
     if (centerBin >= 1 && centerBin < fftData.length - 1) {
       const energy = fftData[centerBin]
       const ambient = (fftData[centerBin - 1] + fftData[centerBin + 1]) / 2
-      // If the targeted mains bin stands out significantly above its neighbors
-      if (energy > 40 && energy > ambient * 1.45) {
+      if (energy > -60 && energy > ambient + 6) {
         return targetHz
       }
     }
@@ -314,108 +385,240 @@ export function detectStableHum(
 }
 
 /**
- * Real-time Sound Event Detector
- * Analyzes audio frames over time to detect:
- * - Sudden transient events (claps, taps, drops, slams)
- * - Sustained drone / tone events
- * - Periodic rhythmic bursts
- * - Speech-like harmonic patterns
+ * Compares a byte spectral profile with a stored baseline profile.
+ * Returns a 0..100 mean absolute percentage difference.
+ */
+export function computeProfileDrift(
+  currentProfile: readonly number[],
+  baselineProfile: readonly number[]
+): number {
+  const count = Math.min(currentProfile.length, baselineProfile.length)
+  if (count === 0) return 0
+  let difference = 0
+  for (let i = 0; i < count; i++) {
+    difference += Math.abs(currentProfile[i] - baselineProfile[i])
+  }
+  return Math.round((difference / count / 255) * 1000) / 10
+}
+
+function createEvent(
+  now: number,
+  type: SoundEventType,
+  label: string,
+  peakDbfs: number,
+  durationMs: number,
+  confidence: number,
+  dominantHz?: number
+): SoundEvent {
+  return {
+    id: `ev-${now}-${Math.random().toString(36).slice(2, 8)}`,
+    timestamp: now,
+    timestampFormatted: new Date(now).toTimeString().split(' ')[0],
+    type,
+    label,
+    peakDbfs: Math.round(peakDbfs * 10) / 10,
+    durationMs,
+    confidence,
+    dominantHz,
+  }
+}
+
+/**
+ * Heuristic real-time event detector. Detects amplitude/spectral-change
+ * patterns, not semantic sound identity.
  */
 export class SoundEventDetector {
   private lastTriggerTime = 0
   private runningLevelHistory: number[] = []
   private sustainedStartTime = 0
   private isSustainedActive = false
+  private sustainedEventEmitted = false
 
-  /**
-   * Evaluates the current audio frame for sound events.
-   * Returns a new SoundEvent if triggered, otherwise null.
-   */
+  public reset(): void {
+    this.lastTriggerTime = 0
+    this.runningLevelHistory = []
+    this.sustainedStartTime = 0
+    this.isSustainedActive = false
+    this.sustainedEventEmitted = false
+  }
+
   public evaluateFrame(
     timestamp: number,
     currentRmsDbfs: number,
     peakDbfs: number,
     dominantHz: number | undefined,
     spectralFlatness: number,
-    sensitivity: number, // 1 (low sensitivity) to 10 (high sensitivity)
+    sensitivity: number,
     cooldownMs: number
   ): SoundEvent | null {
-    // Keep 30-frame rolling RMS window (~500ms)
+    if (!Number.isFinite(currentRmsDbfs)) return null
+
     this.runningLevelHistory.push(currentRmsDbfs)
-    if (this.runningLevelHistory.length > 30) {
+    if (this.runningLevelHistory.length > 100) {
       this.runningLevelHistory.shift()
     }
-
     if (this.runningLevelHistory.length < 5) return null
 
-    // Background baseline level is median of recent history
     const sorted = [...this.runningLevelHistory].sort((a, b) => a - b)
     const baselineDbfs = sorted[Math.floor(sorted.length / 2)]
-
-    // Sensitivity threshold: sensitivity 10 triggers on +6dB jump, sensitivity 1 triggers on +25dB jump
-    const deltaThresholdDb = 28 - sensitivity * 2.2
+    const deltaThresholdDb = 28 - clamp(sensitivity, 1, 10) * 2.2
     const levelJump = currentRmsDbfs - baselineDbfs
-
     const now = timestamp
+    const effectiveCooldown = Math.max(0, cooldownMs)
 
-    // 1. Detect Transient Event (sudden energetic spike)
     if (levelJump > deltaThresholdDb && currentRmsDbfs > -45) {
-      if (now - this.lastTriggerTime > cooldownMs) {
+      if (now - this.lastTriggerTime > effectiveCooldown) {
         this.lastTriggerTime = now
 
-        // Classify transient vs speech-like based on spectral characteristics
         let type: SoundEventType = 'transient'
-        let label = 'Transient Impulse (Tap/Clap)'
-        let confidence = 85
+        let label = 'Transient impulse (heuristic)'
+        let confidence = 75
 
-        if (dominantHz && dominantHz >= 150 && dominantHz <= 3500 && spectralFlatness > 0.15 && spectralFlatness < 0.6) {
+        if (
+          dominantHz &&
+          dominantHz >= 150 &&
+          dominantHz <= 3500 &&
+          spectralFlatness > 0.15 &&
+          spectralFlatness < 0.6
+        ) {
           type = 'speech-like'
-          label = 'Vocal / Speech Activity'
-          confidence = 75
+          label = 'Speech-like harmonic burst (heuristic)'
+          confidence = 55
         } else if (peakDbfs > -3) {
-          label = 'High-Impact Transient'
-          confidence = 95
+          label = 'High-impact transient'
+          confidence = 85
         }
 
-        return {
-          id: `ev-${now}-${Math.random().toString(36).slice(2, 6)}`,
-          timestamp: now,
-          timestampFormatted: new Date(now).toTimeString().split(' ')[0],
-          type,
-          label,
-          peakDbfs: Math.round(peakDbfs * 10) / 10,
-          durationMs: 120,
-          confidence,
-          dominantHz,
-        }
+        return createEvent(now, type, label, peakDbfs, 120, confidence, dominantHz)
       }
     }
 
-    // 2. Detect Sustained Sound (e.g., fan starting, vacuum, continuous tone)
-    if (currentRmsDbfs > baselineDbfs + 8 && currentRmsDbfs > -48) {
+    const onset = currentRmsDbfs > baselineDbfs + 8 && currentRmsDbfs > -48
+    const released = currentRmsDbfs <= baselineDbfs + 4 || currentRmsDbfs <= -52
+
+    if (onset) {
       if (!this.isSustainedActive) {
         this.isSustainedActive = true
         this.sustainedStartTime = now
-      } else {
+        this.sustainedEventEmitted = false
+      } else if (!this.sustainedEventEmitted) {
         const duration = now - this.sustainedStartTime
-        if (duration > 1500 && now - this.lastTriggerTime > cooldownMs * 2) {
+        if (duration > 1500 && now - this.lastTriggerTime > effectiveCooldown * 2) {
           this.lastTriggerTime = now
+          this.sustainedEventEmitted = true
           const isTone = spectralFlatness < 0.15
-          return {
-            id: `ev-${now}-${Math.random().toString(36).slice(2, 6)}`,
-            timestamp: now,
-            timestampFormatted: new Date(now).toTimeString().split(' ')[0],
-            type: 'sustained',
-            label: isTone ? `Sustained Tone (~${Math.round(dominantHz || 0)} Hz)` : 'Sustained Ambient Noise',
-            peakDbfs: Math.round(peakDbfs * 10) / 10,
-            durationMs: duration,
-            confidence: isTone ? 90 : 75,
-            dominantHz,
-          }
+          return createEvent(
+            now,
+            'sustained',
+            isTone
+              ? `Sustained tone ~${Math.round(dominantHz || 0)} Hz (heuristic)`
+              : 'Sustained ambient level (heuristic)',
+            peakDbfs,
+            duration,
+            isTone ? 70 : 60,
+            dominantHz
+          )
         }
       }
-    } else {
+    } else if (released) {
       this.isSustainedActive = false
+      this.sustainedStartTime = 0
+      this.sustainedEventEmitted = false
+    }
+
+    return null
+  }
+}
+
+export interface AmbientChange {
+  direction: 'above' | 'below'
+  deltaDb: number
+  centroidDeltaHz: number
+  profileDrift: number
+  durationMs: number
+}
+
+/**
+ * Baseline-relative ambient change detector with hysteresis and one-shot alerts.
+ */
+export class AmbientChangeDetector {
+  private candidateDirection: 'above' | 'below' | null = null
+  private candidateSince = 0
+  private lastAlertTime = 0
+  private lastAlertedDirection: 'above' | 'below' | null = null
+  private readonly onsetDb: number
+  private readonly releaseDb: number
+  private readonly holdMs: number
+  private readonly cooldownMs: number
+  private readonly profileDriftThreshold: number
+
+  public constructor(
+    onsetDb = 6,
+    releaseDb = 3,
+    holdMs = 2000,
+    cooldownMs = 30000,
+    profileDriftThreshold = 15
+  ) {
+    this.onsetDb = onsetDb
+    this.releaseDb = releaseDb
+    this.holdMs = holdMs
+    this.cooldownMs = cooldownMs
+    this.profileDriftThreshold = profileDriftThreshold
+  }
+
+  public reset(): void {
+    this.candidateDirection = null
+    this.candidateSince = 0
+    this.lastAlertTime = 0
+    this.lastAlertedDirection = null
+  }
+
+  public evaluate(
+    timestamp: number,
+    currentRmsDbfs: number,
+    baselineRmsDbfs: number,
+    currentCentroidHz: number,
+    baselineCentroidHz: number,
+    profileDrift = 0
+  ): AmbientChange | null {
+    if (!Number.isFinite(currentRmsDbfs) || !Number.isFinite(baselineRmsDbfs)) return null
+
+    const deltaDb = currentRmsDbfs - baselineRmsDbfs
+    const centroidDeltaHz = currentCentroidHz - baselineCentroidHz
+    const isAbove = deltaDb >= this.onsetDb || profileDrift >= this.profileDriftThreshold
+    const isBelow = deltaDb <= -this.onsetDb
+    const direction = isAbove ? 'above' : isBelow ? 'below' : null
+    const isReleased =
+      Math.abs(deltaDb) <= this.releaseDb && profileDrift < this.profileDriftThreshold * 0.6
+
+    if (!direction || isReleased) {
+      this.candidateDirection = null
+      this.candidateSince = 0
+      if (isReleased) this.lastAlertedDirection = null
+      return null
+    }
+
+    if (direction !== this.candidateDirection) {
+      this.candidateDirection = direction
+      this.candidateSince = timestamp
+      return null
+    }
+
+    const heldFor = timestamp - this.candidateSince
+    if (
+      heldFor >= this.holdMs &&
+      this.lastAlertedDirection !== direction &&
+      timestamp - this.lastAlertTime >= this.cooldownMs
+    ) {
+      this.lastAlertedDirection = direction
+      this.lastAlertTime = timestamp
+      return {
+        direction,
+        deltaDb: Math.round(deltaDb * 10) / 10,
+        centroidDeltaHz: Math.round(centroidDeltaHz),
+        profileDrift,
+        durationMs: heldFor,
+      }
     }
 
     return null

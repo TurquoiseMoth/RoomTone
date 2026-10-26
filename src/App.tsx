@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from 'react'
+import { useState, useCallback, useEffect, useRef } from 'react'
 import './App.css'
 import DeviceSelector from './components/DeviceSelector'
 import Waveform from './components/Waveform'
@@ -11,6 +11,7 @@ import AnalysisSettings from './components/AnalysisSettings'
 import MessagesLog from './components/MessagesLog'
 import Icon from './components/Icon'
 import { useAudioAnalyzer } from './hooks/useAudioAnalyzer'
+import { usePwaStatus } from './hooks/usePwaStatus'
 import type { ViewMode, PanelVisibility } from './types/audio'
 
 function App() {
@@ -52,9 +53,12 @@ function App() {
     settings,
     metrics,
     events,
+    baselines,
     currentBaseline,
     isCalibratingBaseline,
     isRecordingSession,
+    sessionSaveNotice,
+    rawAudioSupported,
     sessionDurationSec,
     sessionName,
     setSessionName,
@@ -69,22 +73,38 @@ function App() {
     startSessionRecording,
     stopSessionRecording,
     startBaselineCalibration,
+    selectBaseline,
+    deleteBaseline,
     markEventManually,
     clearEvents,
+    dismissSessionSaveNotice,
+    retryLastSessionSave,
   } = useAudioAnalyzer({
     onLog: handleLog,
   })
 
   const isListening = status === 'active' || status === 'paused'
+  const pwa = usePwaStatus()
+  const offlineReadyLoggedRef = useRef(false)
+
+  useEffect(() => {
+    if (!pwa.isOfflineReady || offlineReadyLoggedRef.current) return
+    offlineReadyLoggedRef.current = true
+    handleLog('Offline application shell ready. Relaunch will work without a network connection.')
+  }, [pwa.isOfflineReady, handleLog])
 
   const toggleFullscreen = () => {
-    if (!document.fullscreenElement) {
-      document.documentElement.requestFullscreen().catch(() => {})
-      setIsFullscreen(true)
-    } else {
-      document.exitFullscreen().catch(() => {})
-      setIsFullscreen(false)
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {})
+      return
     }
+    if (!document.fullscreenEnabled || !document.documentElement.requestFullscreen) {
+      handleLog('Fullscreen mode is not available in this browser.')
+      return
+    }
+    void document.documentElement.requestFullscreen().catch(() => {
+      handleLog('Fullscreen mode could not be entered.')
+    })
   }
 
   useEffect(() => {
@@ -144,11 +164,49 @@ function App() {
 
         {/* Right Header Actions */}
         <div className="header-actions-right">
+          {isRecordingSession && (
+            <button
+              className="recording-badge"
+              onClick={() => setViewMode('sessions')}
+              title="Session recording in progress — open the sessions view"
+              aria-label="Session recording in progress. Open sessions view."
+            >
+              <span className="recording-badge-dot" aria-hidden="true" />
+              REC {sessionDurationSec.toFixed(1)}s
+            </button>
+          )}
+
+          {!pwa.isOnline && (
+            <span className="offline-badge" title="Microphone analysis continues without a network connection">
+              OFFLINE
+            </span>
+          )}
+
+          {pwa.canInstall && (
+            <button
+              className="mini-btn action-btn install-btn"
+              onClick={() => {
+                void pwa.install().catch(() => {
+                  handleLog('Install prompt was dismissed or is no longer available.')
+                })
+              }}
+              title="Install RoomTone as a standalone app"
+            >
+              INSTALL
+            </button>
+          )}
+
           {/* Master Start / Stop Button */}
           <button
             className={`master-trigger-btn ${isListening ? 'active' : ''}`}
             onClick={toggle}
-            title={isListening ? 'Stop audio capture' : 'Start audio capture'}
+            title={
+              isRecordingSession
+                ? 'Stop audio capture and save the active session'
+                : isListening
+                  ? 'Stop audio capture'
+                  : 'Start audio capture'
+            }
           >
             <Icon name={isListening ? 'stop' : 'play'} className="btn-icon" />
             {isListening ? 'STOP CAPTURE' : 'START CAPTURE'}
@@ -184,6 +242,7 @@ function App() {
                 <Waveform
                   analyser={analyser}
                   isListening={status === 'active'}
+                  status={status}
                   events={events}
                   sampleRate={sampleRate}
                 />
@@ -195,6 +254,7 @@ function App() {
                 <SpectrumAnalyzer
                   analyser={analyser}
                   isListening={status === 'active'}
+                  status={status}
                   sampleRate={sampleRate}
                   metrics={metrics}
                 />
@@ -206,6 +266,7 @@ function App() {
               <div className="grid-cell cell-meter">
                 <SoundMeter
                   isListening={status === 'active'}
+                  isRecordingSession={isRecordingSession}
                   metrics={metrics}
                   referenceOffsetDb={settings.referenceLevelDb}
                   onReferenceOffsetChange={(offset) =>
@@ -221,6 +282,7 @@ function App() {
                 <Spectrogram
                   analyser={analyser}
                   isListening={status === 'active'}
+                  status={status}
                   sampleRate={sampleRate}
                 />
               </div>
@@ -232,8 +294,11 @@ function App() {
                   metrics={metrics}
                   events={events}
                   currentBaseline={currentBaseline}
+                  baselines={baselines}
                   isCalibratingBaseline={isCalibratingBaseline}
                   isListening={status === 'active'}
+                  onSelectBaseline={selectBaseline}
+                  onDeleteBaseline={deleteBaseline}
                   settings={settings}
                   onStartBaselineCalibration={startBaselineCalibration}
                   onMarkEventManually={markEventManually}
@@ -261,6 +326,7 @@ function App() {
             <Waveform
               analyser={analyser}
               isListening={status === 'active'}
+              status={status}
               events={events}
               sampleRate={sampleRate}
             />
@@ -272,6 +338,7 @@ function App() {
             <SpectrumAnalyzer
               analyser={analyser}
               isListening={status === 'active'}
+              status={status}
               sampleRate={sampleRate}
               metrics={metrics}
             />
@@ -283,6 +350,7 @@ function App() {
             <Spectrogram
               analyser={analyser}
               isListening={status === 'active'}
+              status={status}
               sampleRate={sampleRate}
             />
           </div>
@@ -294,8 +362,11 @@ function App() {
               metrics={metrics}
               events={events}
               currentBaseline={currentBaseline}
+              baselines={baselines}
               isCalibratingBaseline={isCalibratingBaseline}
               isListening={status === 'active'}
+              onSelectBaseline={selectBaseline}
+              onDeleteBaseline={deleteBaseline}
               settings={settings}
               onStartBaselineCalibration={startBaselineCalibration}
               onMarkEventManually={markEventManually}
@@ -309,6 +380,8 @@ function App() {
           <div className="dedicated-full-view">
             <SessionManager
               isRecordingSession={isRecordingSession}
+              isListening={status === 'active'}
+              rawAudioSupported={rawAudioSupported}
               sessionDurationSec={sessionDurationSec}
               sessionName={sessionName}
               onStartRecording={startSessionRecording}
@@ -319,7 +392,41 @@ function App() {
         )}
       </main>
 
-      {/* 3. Settings & Controls Drawer */}
+      {/* 3. Session save notification */}
+      {pwa.updateAvailable && (
+        <div className="pwa-update-banner" role="status" aria-live="polite">
+          <span>A newer RoomTone application shell is ready.</span>
+          <button className="text-link-btn" onClick={pwa.applyUpdate}>
+            UPDATE AND RELOAD
+          </button>
+        </div>
+      )}
+
+      {sessionSaveNotice && (
+        <div
+          className={`session-toast toast-${sessionSaveNotice.kind}`}
+          role={sessionSaveNotice.kind === 'error' ? 'alert' : 'status'}
+          aria-live={sessionSaveNotice.kind === 'error' ? 'assertive' : 'polite'}
+        >
+          <span className="session-toast-message">{sessionSaveNotice.message}</span>
+          <div className="session-toast-actions">
+            {sessionSaveNotice.canRetry && (
+              <button className="text-link-btn" onClick={() => void retryLastSessionSave()}>
+                RETRY
+              </button>
+            )}
+            <button
+              className="text-link-btn"
+              onClick={dismissSessionSaveNotice}
+              aria-label="Dismiss session save notification"
+            >
+              DISMISS
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 4. Settings & Controls Drawer */}
       <AnalysisSettings
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}

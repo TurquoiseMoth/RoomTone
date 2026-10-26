@@ -1,16 +1,39 @@
 {
   "name": "RoomTone — Acoustic Room Analyzer",
   "short_name": "RoomTone",
-  "description": "Professional acoustic room analysis, real-time FFT spectrum, waveform oscilloscope, spectrogram, and ambient baseline monitor.",
+  "description": "Local acoustic room analysis with real-time FFT spectrum, waveform oscilloscope, spectrogram, session baselines, and offline-capable operation.",
+  "id": "/",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
+  "orientation": "any",
   "background_color": "#070709",
-  "theme_color": "#D4AF37",
+  "theme_color": "#070709",
+  "categories": ["utilities", "productivity"],
   "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
     {
       "src": "/favicon.svg",
       "sizes": "any",
-      "type": "image/svg+xml"
+      "type": "image/svg+xml",
+      "purpose": "any"
     }
   ]
 }
