@@ -76,7 +76,7 @@ export default function AcousticPatterns({
           <input
             type="text"
             className="gold-input"
-            style={{ width: '130px', padding: '2px 6px', fontSize: '10px' }}
+            style={{ width: '130px', minWidth: '110px', flex: '0 1 130px', padding: '2px 6px', fontSize: '10px' }}
               value={manualEventLabel}
               aria-label="Manual event annotation"
               onChange={(e) => setManualEventLabel(e.target.value)}
