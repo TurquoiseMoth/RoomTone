@@ -6,6 +6,7 @@ import type {
   AudioSettings,
 } from '../types/audio'
 import Icon from './Icon'
+import { baselineLevelDeltaDbfs } from '../lib/baselines'
 
 interface AcousticPatternsProps {
   metrics: AcousticMetrics
@@ -46,7 +47,11 @@ export default function AcousticPatterns({
   let baselineCentroidDelta: number | null = null
 
   if (currentBaseline && isListening) {
-    baselineRmsDelta = Math.round((metrics.rmsDbfs - currentBaseline.ambientRmsDbfs) * 10) / 10
+    baselineRmsDelta = baselineLevelDeltaDbfs(
+      metrics.rmsDbfs,
+      settings.referenceLevelDb,
+      currentBaseline
+    )
     baselineCentroidDelta = Math.round(metrics.spectralCentroidHz - currentBaseline.spectralCentroidHz)
   }
 
@@ -216,16 +221,36 @@ export default function AcousticPatterns({
                   <div>
                     <span className="mini-label">PROFILE DRIFT:</span>{' '}
                     <span className="audio-readout">
-                      {(isListening ? metrics.profileDrift : 0).toFixed(1)}%
+                      {!isListening
+                        ? '0.0%'
+                        : metrics.profileDriftStatus === 'unsupported'
+                          ? 'unavailable'
+                          : `${metrics.profileDrift.toFixed(1)}%`}
                     </span>
                   </div>
+                </div>
+                <div className="mini-label">
+                  Reference trim {currentBaseline.referenceLevelDb ?? 0} dB ·{' '}
+                  {metrics.profileDriftStatus === 'approximate'
+                    ? 'Approximate comparison: baseline FFT/input rate differs or metadata is legacy.'
+                    : metrics.profileDriftStatus === 'unsupported'
+                      ? 'Spectral comparison is unavailable; level comparison remains relative dBFS.'
+                      : 'Comparable spectral profile.'}
                 </div>
 
                 {onDeleteBaseline && (
                   <button
                     className="text-link-btn baseline-delete-btn"
-                    onClick={() => void onDeleteBaseline(currentBaseline.id)}
-                    title="Delete this stored baseline"
+                    onClick={() => {
+                      if (
+                        window.confirm(
+                          `Delete stored baseline "${currentBaseline.roomName}"? This cannot be undone.`
+                        )
+                      ) {
+                        void onDeleteBaseline(currentBaseline.id)
+                      }
+                    }}
+                    title="Delete this stored baseline from local storage"
                   >
                     DELETE BASELINE
                   </button>
@@ -275,8 +300,12 @@ export default function AcousticPatterns({
           <div className="card-header flex-between">
             <span>SOUND EVENTS ({events.length})</span>
             {events.length > 0 && (
-              <button className="text-link-btn" onClick={onClearEvents}>
-                CLEAR
+              <button
+                className="text-link-btn"
+                onClick={onClearEvents}
+                title="Clear the live event display. Events recorded in an active session are preserved."
+              >
+                CLEAR FEED
               </button>
             )}
           </div>

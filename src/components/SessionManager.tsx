@@ -1,19 +1,30 @@
 import { useState, useEffect, useCallback, useMemo } from 'react'
-import type { FormEvent } from 'react'
-import type { SavedSession, SessionSummary } from '../types/audio'
+import type { ChangeEvent, FormEvent } from 'react'
+import type { GuidedScanState, SavedSession, SessionSummary } from '../types/audio'
 import {
   getAllSessions,
+  getAllBaselines,
   deleteSessionFromDB,
   saveSessionToDB,
   exportSessionAsCSV,
   exportSessionAsJSON,
   exportSessionAudio,
+  exportBackupJSON,
+  importBackupRecords,
   getStorageEstimate,
   formatBytes,
+  type ImportConflictBehavior,
 } from '../lib/storage'
+import {
+  MAX_BACKUP_BYTES,
+  parseBackupJson,
+  summarizeBackup,
+  type RoomToneBackup,
+} from '../lib/backup'
 import Icon from './Icon'
 import { useDialogFocus } from '../hooks/useDialogFocus'
 import { normalizeSessionSummary } from '../lib/session'
+import { cleanDisplayText } from '../lib/text'
 
 interface SessionManagerProps {
   isRecordingSession: boolean
@@ -21,9 +32,21 @@ interface SessionManagerProps {
   rawAudioSupported: boolean
   sessionDurationSec: number
   sessionName: string
-  onStartRecording: (name: string, recordAudio: boolean) => void
+  guidedScan: GuidedScanState
+  onStartRecording: (name: string, recordAudio: boolean) => boolean
   onStopRecording: () => Promise<SavedSession | null>
+  onStartGuidedScan: (
+    durationSeconds: number,
+    name: string,
+    recordAudio: boolean
+  ) => boolean
+  onCancelGuidedScan: () => void
   onSetSessionName: (name: string) => void
+}
+
+interface ImportPreview {
+  filename: string
+  backup: RoomToneBackup
 }
 
 function getSummary(session: SavedSession): SessionSummary {
@@ -44,14 +67,22 @@ export default function SessionManager({
   rawAudioSupported,
   sessionDurationSec,
   sessionName,
+  guidedScan,
   onStartRecording,
   onStopRecording,
+  onStartGuidedScan,
+  onCancelGuidedScan,
   onSetSessionName,
 }: SessionManagerProps) {
   const [sessions, setSessions] = useState<SavedSession[]>([])
   const [recordRawAudio, setRecordRawAudio] = useState(false)
+  const [guidedDurationSec, setGuidedDurationSec] = useState(60)
   const [storageInfo, setStorageInfo] = useState<{ usage: number; quota: number } | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [actionMessage, setActionMessage] = useState<string | null>(null)
+  const [importPreview, setImportPreview] = useState<ImportPreview | null>(null)
+  const [importConflict, setImportConflict] = useState<ImportConflictBehavior>('skip')
+  const [isImporting, setIsImporting] = useState(false)
   const [sessionDialog, setSessionDialog] = useState<SessionDialog | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const [renameError, setRenameError] = useState<string | null>(null)
@@ -59,6 +90,13 @@ export default function SessionManager({
   const sessionDialogRef = useDialogFocus<HTMLDivElement>(
     sessionDialog !== null,
     closeSessionDialog
+  )
+  const closeImportPreview = useCallback(() => {
+    if (!isImporting) setImportPreview(null)
+  }, [isImporting])
+  const importDialogRef = useDialogFocus<HTMLDivElement>(
+    importPreview !== null,
+    closeImportPreview
   )
 
   // Selected session for timeline inspection
@@ -136,7 +174,10 @@ export default function SessionManager({
   const handleRename = async (session: SavedSession, name: string) => {
     setActionError(null)
     try {
-      const updated = { ...session, name }
+      const updated = {
+        ...session,
+        name: cleanDisplayText(name, 'Untitled session', 100),
+      }
       await saveSessionToDB(updated)
       await reloadSessions()
       if (inspectingSession?.id === session.id) setInspectingSession(updated)
@@ -182,6 +223,66 @@ export default function SessionManager({
     }
   }
 
+  const handleBackupExport = async () => {
+    setActionError(null)
+    setActionMessage(null)
+    try {
+      const baselines = await getAllBaselines()
+      exportBackupJSON(sessions, baselines)
+      setActionMessage(
+        `Backup created with ${sessions.length} sessions and ${baselines.length} baselines. Raw audio is not included.`
+      )
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'The backup could not be created.')
+    }
+  }
+
+  const handleBackupFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+    setActionError(null)
+    setActionMessage(null)
+    if (file.size > MAX_BACKUP_BYTES) {
+      setActionError(
+        `Backup files must be smaller than ${MAX_BACKUP_BYTES / 1024 / 1024} MB.`
+      )
+      return
+    }
+    try {
+      const backup = parseBackupJson(await file.text())
+      setImportConflict('skip')
+      setImportPreview({ filename: file.name, backup })
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'The backup could not be read.')
+    }
+  }
+
+  const handleImportBackup = async () => {
+    if (!importPreview) return
+    setIsImporting(true)
+    setActionError(null)
+    setActionMessage(null)
+    try {
+      const result = await importBackupRecords(
+        importPreview.backup.sessions,
+        importPreview.backup.baselines,
+        importConflict
+      )
+      await reloadSessions()
+      window.dispatchEvent(new CustomEvent('roomtone:session-saved'))
+      setActionMessage(
+        `Imported ${result.sessionsImported} sessions and ${result.baselinesImported} baselines. ` +
+          `Skipped ${result.sessionsSkipped} sessions and ${result.baselinesSkipped} baselines.`
+      )
+      setImportPreview(null)
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'The backup could not be imported.')
+    } finally {
+      setIsImporting(false)
+    }
+  }
+
   const inspectingSummary = inspectingSession ? getSummary(inspectingSession) : null
   const compareASummary = useMemo(() => (compareA ? getSummary(compareA) : null), [compareA])
   const compareBSummary = useMemo(() => (compareB ? getSummary(compareB) : null), [compareB])
@@ -196,6 +297,16 @@ export default function SessionManager({
     timelineEndSec,
     0.1
   )
+  const guidedProgress =
+    guidedScan.durationSeconds > 0
+      ? Math.min(100, (guidedScan.elapsedSeconds / guidedScan.durationSeconds) * 100)
+      : 0
+  const compareNormalizedDelta =
+    compareASummary && compareBSummary && compareA && compareB
+      ? compareBSummary.leqDbfs -
+        (compareB.referenceLevelDb ?? 0) -
+        (compareASummary.leqDbfs - (compareA.referenceLevelDb ?? 0))
+      : 0
 
   // Current timeline point during scrubber replay (nearest sample to the cursor)
   const currentReplayPoint = useMemo(
@@ -269,13 +380,98 @@ export default function SessionManager({
             />
             <span>Raw Audio{rawAudioSupported ? '' : ' (unsupported)'}</span>
           </label>
+
+          <select
+            className="gold-select guided-duration-select"
+            value={guidedDurationSec}
+            aria-label="Guided scan duration"
+            onChange={(event) => setGuidedDurationSec(Number(event.target.value))}
+            disabled={isRecordingSession}
+            title="Fixed guided scan duration"
+          >
+            <option value={30}>30 sec</option>
+            <option value={60}>1 min</option>
+            <option value={120}>2 min</option>
+            <option value={300}>5 min</option>
+            <option value={600}>10 min</option>
+          </select>
+          <button
+            className="mini-btn action-btn"
+            onClick={() =>
+              onStartGuidedScan(
+                guidedDurationSec,
+                sessionName.trim() || 'Guided Room Scan',
+                recordRawAudio && rawAudioSupported
+              )
+            }
+            disabled={!isListening || isRecordingSession}
+            title={
+              isListening
+                ? 'Run a fixed-duration scan and save its summary automatically'
+                : 'Start microphone capture before running a guided scan'
+            }
+          >
+            GUIDED SCAN
+          </button>
+
+          <button
+            className="text-link-btn"
+            onClick={() => void handleBackupExport()}
+            title="Export all session and baseline metadata without raw audio"
+          >
+            EXPORT BACKUP
+          </button>
+          <label
+            className="text-link-btn"
+            title="Import a versioned RoomTone JSON backup"
+            aria-disabled={isRecordingSession}
+          >
+            IMPORT BACKUP
+            <input
+              type="file"
+              accept="application/json,.json"
+              className="file-input-hidden"
+              onChange={(event) => void handleBackupFile(event)}
+              disabled={isRecordingSession}
+            />
+          </label>
         </div>
       </div>
+
+      {guidedScan.status === 'running' && (
+        <div className="guided-scan-banner" role="status" aria-live="polite">
+          <div className="guided-scan-copy">
+            <strong>GUIDED SCAN · {guidedScan.elapsedSeconds.toFixed(1)}s / {guidedScan.durationSeconds}s</strong>
+            <div className="guided-scan-track" aria-hidden="true">
+              <div className="guided-scan-fill" style={{ width: `${guidedProgress}%` }} />
+            </div>
+          </div>
+          <button className="text-link-btn" onClick={onCancelGuidedScan}>
+            CANCEL SCAN
+          </button>
+        </div>
+      )}
+
+      {guidedScan.status === 'completed' && (
+        <div className="inline-success" role="status">
+          Guided scan finished and saved automatically.
+          {guidedScan.sessionId ? ' Inspect it from the saved sessions list.' : ''}
+        </div>
+      )}
 
       {actionError && (
         <div className="inline-error" role="alert">
           <span>{actionError}</span>
           <button className="text-link-btn" onClick={() => setActionError(null)}>
+            DISMISS
+          </button>
+        </div>
+      )}
+
+      {actionMessage && (
+        <div className="inline-success" role="status">
+          <span>{actionMessage}</span>
+          <button className="text-link-btn" onClick={() => setActionMessage(null)}>
             DISMISS
           </button>
         </div>
@@ -317,11 +513,20 @@ export default function SessionManager({
                   </div>
 
                   <div className="session-stats-summary audio-readout">
-                    <span>{sess.durationSeconds.toFixed(1)}s</span>
+                    <span>{sess.durationSeconds.toFixed(1)}s wall</span>
+                    <span>•</span>
+                    <span>
+                      {sess.capturedDurationSeconds !== undefined
+                        ? `${sess.capturedDurationSeconds.toFixed(1)}s captured`
+                        : 'captured time unavailable'}
+                    </span>
                     <span>•</span>
                     <span>Leq: {getSummary(sess).leqDbfs.toFixed(1)} dBFS</span>
                     <span>•</span>
                     <span>EVENTS: {sess.events.length}</span>
+                    {sess.recoveredIncomplete && (
+                      <span className="badge-pill">recovered</span>
+                    )}
                   </div>
 
                   <div className="session-actions-row" onClick={(e) => e.stopPropagation()}>
@@ -388,8 +593,25 @@ export default function SessionManager({
                   </div>
                   <div className="inspector-subtitle audio-readout">
                     Started: {new Date(inspectingSession.createdAt).toLocaleString()} • Ended:{' '}
-                    {new Date(sessionEnd(inspectingSession)).toLocaleString()} • Captured:{' '}
-                    {effectiveDurationSec.toFixed(1)}s
+                    {new Date(sessionEnd(inspectingSession)).toLocaleString()} • Wall:{' '}
+                    {inspectingSession.durationSeconds.toFixed(1)}s • Captured:{' '}
+                    {(inspectingSession.capturedDurationSeconds ?? effectiveDurationSec).toFixed(1)}s
+                    {inspectingSession.pausedDurationSeconds
+                      ? ` • Paused: ${inspectingSession.pausedDurationSeconds.toFixed(1)}s`
+                      : ''}
+                  </div>
+                  <div className="inspector-subtitle audio-readout">
+                    Reference trim: {inspectingSession.referenceLevelDb ?? 0} dB (relative dBFS,
+                    not SPL calibration)
+                    {inspectingSession.timelineDownsampled
+                      ? ` • Timeline downsampled to ${inspectingSession.timeline.length} points`
+                      : ''}
+                    {inspectingSession.eventsDropped
+                      ? ` • ${inspectingSession.eventsDropped} events not stored`
+                      : ''}
+                    {inspectingSession.recoveredIncomplete
+                      ? ' • Recovered incomplete session; raw audio unavailable'
+                      : ''}
                   </div>
                   {inspectingSummary && (
                     <div className="inspector-subtitle audio-readout">
@@ -532,7 +754,8 @@ export default function SessionManager({
 
                 {compareA && compareASummary && (
                   <div className="comp-stats-card">
-                    <div><strong>DURATION:</strong> {compareA.durationSeconds.toFixed(1)}s</div>
+                    <div><strong>WALL / CAPTURED:</strong> {compareA.durationSeconds.toFixed(1)}s / {(compareA.capturedDurationSeconds ?? compareA.durationSeconds).toFixed(1)}s</div>
+                    <div><strong>REFERENCE TRIM:</strong> {compareA.referenceLevelDb ?? 0} dB</div>
                     <div><strong>Leq LEVEL:</strong> {compareASummary.leqDbfs.toFixed(1)} dBFS</div>
                     <div><strong>MIN LEVEL:</strong> {compareASummary.minDbfs.toFixed(1)} dBFS</div>
                     <div><strong>MAX LEVEL:</strong> {compareASummary.maxDbfs.toFixed(1)} dBFS</div>
@@ -564,7 +787,8 @@ export default function SessionManager({
 
                 {compareB && compareBSummary && (
                   <div className="comp-stats-card">
-                    <div><strong>DURATION:</strong> {compareB.durationSeconds.toFixed(1)}s</div>
+                    <div><strong>WALL / CAPTURED:</strong> {compareB.durationSeconds.toFixed(1)}s / {(compareB.capturedDurationSeconds ?? compareB.durationSeconds).toFixed(1)}s</div>
+                    <div><strong>REFERENCE TRIM:</strong> {compareB.referenceLevelDb ?? 0} dB</div>
                     <div><strong>Leq LEVEL:</strong> {compareBSummary.leqDbfs.toFixed(1)} dBFS</div>
                     <div><strong>MIN LEVEL:</strong> {compareBSummary.minDbfs.toFixed(1)} dBFS</div>
                     <div><strong>MAX LEVEL:</strong> {compareBSummary.maxDbfs.toFixed(1)} dBFS</div>
@@ -580,16 +804,97 @@ export default function SessionManager({
             {compareA && compareB && compareASummary && compareBSummary && (
               <div className="comp-delta-summary">
                 <strong>ACOUSTIC DELTA:</strong>{' '}
-                Session B Leq is{' '}
+                Session B is{' '}
                 <span className="text-gold audio-readout">
-                  {(compareBSummary.leqDbfs - compareASummary.leqDbfs).toFixed(1)} dB
+                  {compareNormalizedDelta.toFixed(1)} dB
                 </span>{' '}
-                relative to Session A. Centroid shift:{' '}
+                relative to Session A after normalizing each session&apos;s reference trim.
+                Centroid shift:{' '}
                 <span className="text-gold audio-readout">
                   {Math.round(compareBSummary.spectralCentroidHz - compareASummary.spectralCentroidHz)} Hz
-                </span>.
+                </span>
+                .{' '}
+                {(compareA.sampleRate !== compareB.sampleRate ||
+                  compareA.fftSize !== compareB.fftSize) &&
+                  'Different sample rates or FFT sizes make spectral comparisons approximate.'}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {importPreview && (
+        <div className="modal-overlay" onClick={closeImportPreview}>
+          <div
+            ref={importDialogRef}
+            className="modal-window session-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="import-dialog-title"
+            tabIndex={-1}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="modal-header">
+              <span id="import-dialog-title">IMPORT ROOMTONE BACKUP</span>
+              <button
+                className="modal-close-btn"
+                onClick={closeImportPreview}
+                title="Close import"
+                aria-label="Close import dialog"
+                disabled={isImporting}
+              >
+                <Icon name="close" size={16} />
+              </button>
+            </div>
+
+            <div className="session-dialog-body">
+              <p className="session-dialog-copy">
+                <strong>{importPreview.filename}</strong> contains{' '}
+                {summarizeBackup(importPreview.backup)}. Backups contain session and baseline
+                metadata only; raw audio recordings are not included.
+              </p>
+              <div className="comp-select-row">
+                <label htmlFor="import-conflict">DUPLICATE IDS:</label>
+                <select
+                  id="import-conflict"
+                  className="gold-select"
+                  value={importConflict}
+                  onChange={(event) =>
+                    setImportConflict(event.target.value as ImportConflictBehavior)
+                  }
+                  disabled={isImporting}
+                >
+                  <option value="skip">Skip existing records (safer)</option>
+                  <option value="overwrite">Overwrite existing records</option>
+                </select>
+              </div>
+              <p className="session-dialog-copy">
+                Imported records are normalized and written in one database transaction.
+              </p>
+              {actionError && (
+                <div className="inline-error" role="alert">
+                  <span>{actionError}</span>
+                </div>
+              )}
+              <div className="session-dialog-actions">
+                <button
+                  type="button"
+                  className="mini-btn action-btn"
+                  onClick={closeImportPreview}
+                  disabled={isImporting}
+                >
+                  CANCEL
+                </button>
+                <button
+                  type="button"
+                  className="mini-btn action-btn active"
+                  onClick={() => void handleImportBackup()}
+                  disabled={isImporting}
+                >
+                  {isImporting ? 'IMPORTING…' : 'IMPORT BACKUP'}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

@@ -15,6 +15,7 @@ import type {
   SessionTimelinePoint,
   SavedSession,
   SessionSaveNotice,
+  GuidedScanState,
 } from '../types/audio'
 import {
   setupAudio,
@@ -49,10 +50,26 @@ import {
 import {
   buildSpectralProfile,
   ensureAnalysisBuffers,
+  SPECTRAL_PROFILE_BINS,
+  SPECTRAL_PROFILE_MAX_HZ,
+  SPECTRAL_PROFILE_MIN_HZ,
+  SPECTRAL_PROFILE_VERSION,
   type AnalysisBuffers,
 } from '../lib/analysisBuffers'
+import { getBaselineCompatibility } from '../lib/baselines'
+import { DEFAULT_SETTINGS, normalizeSettings } from '../lib/preferences'
 import {
+  clearSessionDraft,
+  createSessionDraft,
+  loadSessionDraft,
+  saveSessionDraft,
+  type SessionDraft,
+} from '../lib/recovery'
+import {
+  downsampleTimeline,
   makeSessionId,
+  MAX_SESSION_EVENTS,
+  MAX_SESSION_TIMELINE_POINTS,
   sessionDurationSeconds,
   SessionAccumulator,
 } from '../lib/session'
@@ -63,14 +80,9 @@ import {
   deleteBaselineFromDB,
   describeStorageError,
 } from '../lib/storage'
+import { cleanDisplayText } from '../lib/text'
 
-export const DEFAULT_SETTINGS: AudioSettings = {
-  fftSize: 2048,
-  smoothingTimeConstant: 0.8,
-  eventSensitivity: 6,
-  eventCooldownMs: 600,
-  referenceLevelDb: 0,
-}
+export { DEFAULT_SETTINGS }
 
 const DEFAULT_METRICS: AcousticMetrics = {
   rmsDbfs: SILENCE_DBFS,
@@ -88,6 +100,7 @@ const DEFAULT_METRICS: AcousticMetrics = {
   lowHighRatio: 1,
   stableHumHz: null,
   profileDrift: 0,
+  profileDriftStatus: 'none',
   isClipping: false,
   signalHealth: 'silent',
 }
@@ -150,8 +163,28 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
   const sessionFftSizeRef = useRef<AudioSettings['fftSize']>(DEFAULT_SETTINGS.fftSize)
   const sessionSampleRateRef = useRef(48000)
   const sessionDeviceLabelRef = useRef('Default Input')
+  const sessionReferenceLevelDbRef = useRef(0)
+  const sessionCapturedMsRef = useRef(0)
+  const sessionPausedMsRef = useRef(0)
+  const sessionResumedAtRef = useRef(0)
+  const sessionPausedAtRef = useRef(0)
+  const sessionTimelineDownsampledRef = useRef(false)
+  const sessionEventsDroppedRef = useRef(0)
+  const lastDraftSavedAtRef = useRef(0)
   const finalizingSessionRef = useRef<Promise<SavedSession | null> | null>(null)
   const lastFailedSessionRef = useRef<SavedSession | null>(null)
+  const [recoveryDraft, setRecoveryDraft] = useState<SessionDraft | null>(() => loadSessionDraft())
+  const recoveryDraftRef = useRef<SessionDraft | null>(recoveryDraft)
+
+  const [guidedScan, setGuidedScan] = useState<GuidedScanState>({
+    status: 'idle',
+    durationSeconds: 60,
+    elapsedSeconds: 0,
+    sessionId: null,
+    name: '',
+  })
+  const guidedDeadlineRef = useRef(0)
+  const guidedCompletingRef = useRef(false)
 
   const leqHistoryRef = useRef<{ timestamp: number; level: number }[]>([])
   const activeDeviceLabelRef = useRef('Default Microphone')
@@ -221,7 +254,11 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
     }
     setEvents((previous) => [event, ...previous.slice(0, 49)])
     if (sessionActiveRef.current) {
-      sessionEventsRef.current.push(event)
+      if (sessionEventsRef.current.length < MAX_SESSION_EVENTS) {
+        sessionEventsRef.current.push(event)
+      } else {
+        sessionEventsDroppedRef.current++
+      }
     }
   }, [])
 
@@ -238,18 +275,102 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
     }
   }, [])
 
+  const capturedDurationMs = useCallback((endedAt: number): number => {
+    if (sessionStartedAtRef.current <= 0) return 0
+    let capturedMs = sessionCapturedMsRef.current
+    if (sessionResumedAtRef.current > 0) {
+      capturedMs += Math.max(0, endedAt - sessionResumedAtRef.current)
+    }
+    return Math.max(0, capturedMs)
+  }, [])
+
+  const pausedDurationMs = useCallback((endedAt: number): number => {
+    let pausedMs = sessionPausedMsRef.current
+    if (sessionPausedAtRef.current > 0) {
+      pausedMs += Math.max(0, endedAt - sessionPausedAtRef.current)
+    }
+    return Math.max(0, pausedMs)
+  }, [])
+
+  const buildSessionSnapshot = useCallback(
+    (endedAt: number): SavedSession | null => {
+      const startedAt = sessionStartedAtRef.current
+      if (startedAt <= 0) return null
+      const duration = sessionDurationSeconds(startedAt, endedAt)
+      const capturedSeconds =
+        Math.round((capturedDurationMs(endedAt) / 1000) * 10) / 10
+      const pausedSeconds = Math.round((pausedDurationMs(endedAt) / 1000) * 10) / 10
+      const timelineResult = downsampleTimeline(
+        sessionTimelineRef.current,
+        MAX_SESSION_TIMELINE_POINTS
+      )
+      const timeline = timelineResult.points
+      const timelineCoverageSeconds =
+        timeline.length > 1
+          ? Math.max(
+              0,
+              timeline[timeline.length - 1].timeOffsetSec - timeline[0].timeOffsetSec
+            )
+          : 0
+
+      return {
+        id: sessionIdRef.current || makeSessionId(),
+        name: sessionNameRef.current,
+        createdAt: startedAt,
+        endedAt,
+        durationSeconds: Math.round(duration * 10) / 10,
+        deviceLabel: sessionDeviceLabelRef.current,
+        sampleRate: sessionSampleRateRef.current,
+        fftSize: sessionFftSizeRef.current,
+        referenceLevelDb: sessionReferenceLevelDbRef.current,
+        capturedDurationSeconds: Math.min(capturedSeconds, duration),
+        pausedDurationSeconds: Math.min(pausedSeconds, duration),
+        timelineCoverageSeconds,
+        timelineDownsampled: Boolean(
+          sessionTimelineDownsampledRef.current || timelineResult.downsampled
+        ),
+        eventsDropped: sessionEventsDroppedRef.current,
+        recoveredIncomplete: false,
+        metricsSummary: sessionAccumulatorRef.current.getSummary(),
+        timeline,
+        events: [...sessionEventsRef.current],
+        hasAudioRecording: false,
+      }
+    },
+    [capturedDurationMs, pausedDurationMs]
+  )
+
+  const checkpointSession = useCallback(
+    (finalized = false) => {
+      if (sessionStartedAtRef.current <= 0) return
+      const now = Date.now()
+      const session = buildSessionSnapshot(now)
+      if (!session) return
+      const saved = saveSessionDraft(createSessionDraft(session, finalized, now))
+      if (!saved) {
+        log('Warning: The local session checkpoint could not be written.')
+      }
+    },
+    [buildSessionSnapshot, log]
+  )
+
   const finalizeSession = useCallback(async (): Promise<SavedSession | null> => {
     if (!sessionActiveRef.current || sessionStartedAtRef.current <= 0) return null
     if (finalizingSessionRef.current) return finalizingSessionRef.current
 
-    const startedAt = sessionStartedAtRef.current
     const endedAt = Date.now()
-    const name = sessionNameRef.current
-    const id = sessionIdRef.current || makeSessionId()
-    const duration = sessionDurationSeconds(startedAt, endedAt)
+    const snapshot = buildSessionSnapshot(endedAt)
+    if (!snapshot) return null
+    const name = snapshot.name
+    const duration = snapshot.durationSeconds
+    const summary = snapshot.metricsSummary
+    const draft = createSessionDraft(snapshot, true, endedAt)
+    saveSessionDraft(draft)
 
     sessionActiveRef.current = false
     sessionStartedAtRef.current = 0
+    sessionResumedAtRef.current = 0
+    sessionPausedAtRef.current = 0
     setIsRecordingSession(false)
 
     const operation = (async (): Promise<SavedSession | null> => {
@@ -274,19 +395,8 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
         }
       }
 
-      const summary = sessionAccumulatorRef.current.getSummary()
       const session: SavedSession = {
-        id,
-        name,
-        createdAt: startedAt,
-        endedAt,
-        durationSeconds: duration,
-        deviceLabel: sessionDeviceLabelRef.current,
-        sampleRate: sessionSampleRateRef.current,
-        fftSize: sessionFftSizeRef.current,
-        metricsSummary: summary,
-        timeline: [...sessionTimelineRef.current],
-        events: [...sessionEventsRef.current],
+        ...snapshot,
         hasAudioRecording: !!audioBlob,
         audioMimeType,
         audioBlob,
@@ -296,12 +406,20 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
       sessionEventsRef.current = []
       sessionAccumulatorRef.current.reset()
       sessionIdRef.current = ''
+      sessionCapturedMsRef.current = 0
+      sessionPausedMsRef.current = 0
+      sessionTimelineDownsampledRef.current = false
+      sessionEventsDroppedRef.current = 0
+      lastDraftSavedAtRef.current = 0
       setSessionDurationSec(duration)
       lastFailedSessionRef.current = null
 
       try {
         await saveSessionToDB(session)
         lastFailedSessionRef.current = null
+        clearSessionDraft()
+        setRecoveryDraft(null)
+        recoveryDraftRef.current = null
         notifySessionSaved()
         setSessionSaveNotice({
           kind: audioWarning ? 'warning' : 'success',
@@ -315,6 +433,8 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
       } catch (error) {
         const message = describeStorageError(error)
         lastFailedSessionRef.current = session
+        setRecoveryDraft(draft)
+        recoveryDraftRef.current = draft
         setSessionSaveNotice({ kind: 'error', message, canRetry: true })
         log(`Error: ${message}`)
       }
@@ -328,7 +448,7 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
     } finally {
       finalizingSessionRef.current = null
     }
-  }, [log, notifySessionSaved])
+  }, [buildSessionSnapshot, log, notifySessionSaved])
 
   const cleanupBaselineTimer = useCallback(() => {
     if (baselineTimeoutRef.current) {
@@ -365,6 +485,14 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
     setMetrics(DEFAULT_METRICS)
     metricsRef.current = DEFAULT_METRICS
   }, [cleanupBaselineTimer, finalizeSession, log])
+
+  useEffect(() => {
+    if (recoveryDraftRef.current) {
+      log(
+        `Recovered an unfinished session checkpoint from ${new Date(recoveryDraftRef.current.updatedAt).toLocaleString()}.`
+      )
+    }
+  }, [log])
 
   const start = useCallback(
     async (deviceIdToUse?: string): Promise<void> => {
@@ -440,10 +568,39 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
           if (nodesRef.current !== nodes) return
           const state = nodes.context.state
           if (state === 'suspended' && statusRef.current === 'active') {
+            if (sessionActiveRef.current && sessionResumedAtRef.current > 0) {
+              const now = Date.now()
+              sessionCapturedMsRef.current += Math.max(0, now - sessionResumedAtRef.current)
+              sessionResumedAtRef.current = 0
+              sessionPausedAtRef.current = now
+              checkpointSession(false)
+            }
+            if (sessionRecorderRef.current?.recorder.state === 'recording') {
+              try {
+                sessionRecorderRef.current.recorder.pause()
+              } catch {
+                // Ignore recorder pause error
+              }
+            }
             statusRef.current = 'paused'
             setStatus('paused')
             log('Audio context suspended by the browser')
           } else if (state === 'running' && statusRef.current === 'paused') {
+            if (sessionActiveRef.current) {
+              const now = Date.now()
+              if (sessionPausedAtRef.current > 0) {
+                sessionPausedMsRef.current += Math.max(0, now - sessionPausedAtRef.current)
+              }
+              sessionPausedAtRef.current = 0
+              sessionResumedAtRef.current = now
+            }
+            if (sessionRecorderRef.current?.recorder.state === 'paused') {
+              try {
+                sessionRecorderRef.current.recorder.resume()
+              } catch {
+                // Ignore recorder resume error
+              }
+            }
             statusRef.current = 'active'
             setStatus('active')
             log('Audio context resumed')
@@ -496,7 +653,7 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
         log(`Error: ${errorText}`)
       }
     },
-    [cleanupBaselineTimer, finalizeSession, log, refreshDevices]
+    [checkpointSession, cleanupBaselineTimer, finalizeSession, log, refreshDevices]
   )
 
   const pause = useCallback(async (): Promise<void> => {
@@ -508,17 +665,24 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
       if (sessionRecorderRef.current?.recorder.state === 'recording') {
         sessionRecorderRef.current.recorder.pause()
       }
+      if (sessionActiveRef.current && sessionResumedAtRef.current > 0) {
+        const now = Date.now()
+        sessionCapturedMsRef.current += Math.max(0, now - sessionResumedAtRef.current)
+        sessionResumedAtRef.current = 0
+        sessionPausedAtRef.current = now
+        checkpointSession(false)
+      }
       statusRef.current = 'paused'
       setStatus('paused')
       log(
         sessionActiveRef.current
-          ? 'Audio processing paused. The session remains open and wall-clock duration continues.'
+          ? 'Audio processing paused. Wall-clock duration continues; captured time excludes this pause.'
           : 'Audio processing paused'
       )
     } catch (error) {
       log(`Error: Could not pause audio (${formatAudioError(error)}).`)
     }
-  }, [log])
+  }, [checkpointSession, log])
 
   const resume = useCallback(async (): Promise<void> => {
     const nodes = nodesRef.current
@@ -528,6 +692,14 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
       await nodes.context.resume()
       if (sessionRecorderRef.current?.recorder.state === 'paused') {
         sessionRecorderRef.current.recorder.resume()
+      }
+      if (sessionActiveRef.current) {
+        const now = Date.now()
+        if (sessionPausedAtRef.current > 0) {
+          sessionPausedMsRef.current += Math.max(0, now - sessionPausedAtRef.current)
+        }
+        sessionPausedAtRef.current = 0
+        sessionResumedAtRef.current = now
       }
       statusRef.current = 'active'
       setStatus('active')
@@ -561,42 +733,69 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
     }
   }, [start, stop])
 
-  const updateSettings = useCallback((newSettings: Partial<AudioSettings>) => {
-    setSettings((previous) => {
-      const updated = { ...previous, ...newSettings }
-      settingsRef.current = updated
+  const updateSettings = useCallback(
+    (newSettings: Partial<AudioSettings>) => {
+      setSettings((previous) => {
+        const updated = normalizeSettings({ ...previous, ...newSettings })
+        if (
+          sessionActiveRef.current &&
+          updated.referenceLevelDb !== previous.referenceLevelDb
+        ) {
+          log(
+            'Reference offset changed. The open session keeps its original offset so all saved levels remain consistent.'
+          )
+        }
+        settingsRef.current = updated
 
-      if (nodesRef.current) {
-        reconfigureAnalyser(
-          nodesRef.current.analyser,
-          updated.fftSize,
-          updated.smoothingTimeConstant
-        )
-      }
-      return updated
-    })
-  }, [])
+        if (nodesRef.current) {
+          reconfigureAnalyser(
+            nodesRef.current.analyser,
+            updated.fftSize,
+            updated.smoothingTimeConstant
+          )
+        }
+        return updated
+      })
+    },
+    [log]
+  )
 
   const startSessionRecording = useCallback(
-    (name = 'Room Tone Session', recordAudio = false): void => {
+    (name = 'Room Tone Session', recordAudio = false): boolean => {
       if (!nodesRef.current || statusRef.current !== 'active') {
         log('Cannot start recording: audio is not active.')
-        return
+        return false
       }
       if (sessionActiveRef.current) {
         log('Cannot start recording: a session is already open.')
-        return
+        return false
+      }
+      if (recoveryDraftRef.current) {
+        const message =
+          'An unfinished session checkpoint must be saved to sessions or discarded before starting another recording.'
+        setSessionSaveNotice({ kind: 'error', message })
+        log(`Cannot start recording: ${message}`)
+        return false
       }
 
       const startedAt = Date.now()
-      const trimmedName = name.trim() || 'Room Tone Session'
+      const trimmedName = cleanDisplayText(name, 'Room Tone Session', 100)
       const nodes = nodesRef.current
 
       sessionIdRef.current = makeSessionId()
       sessionStartedAtRef.current = startedAt
       sessionNameRef.current = trimmedName
       sessionFftSizeRef.current = settingsRef.current.fftSize
+      sessionSampleRateRef.current = nodes.context.sampleRate
       sessionDeviceLabelRef.current = activeDeviceLabelRef.current
+      sessionReferenceLevelDbRef.current = settingsRef.current.referenceLevelDb
+      sessionCapturedMsRef.current = 0
+      sessionPausedMsRef.current = 0
+      sessionResumedAtRef.current = startedAt
+      sessionPausedAtRef.current = 0
+      sessionTimelineDownsampledRef.current = false
+      sessionEventsDroppedRef.current = 0
+      lastDraftSavedAtRef.current = 0
       sessionTimelineRef.current = []
       sessionEventsRef.current = []
       sessionActiveRef.current = true
@@ -633,13 +832,94 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
         `Session recording started: "${trimmedName}"${sessionRecorderRef.current ? ' with raw audio' : ''}.`
       )
       if (warning) log(`Warning: ${warning}`)
+      return true
     },
     [log]
   )
 
+  const finishGuidedScan = useCallback(
+    async (status: 'completed' | 'cancelled'): Promise<SavedSession | null> => {
+      if (guidedCompletingRef.current) return null
+      guidedCompletingRef.current = true
+      guidedDeadlineRef.current = 0
+      setGuidedScan((previous) => ({
+        ...previous,
+        status,
+        elapsedSeconds:
+          status === 'completed' ? previous.durationSeconds : previous.elapsedSeconds,
+      }))
+      const session = await finalizeSession()
+      if (session) {
+        setGuidedScan((previous) => ({ ...previous, sessionId: session.id }))
+      }
+      guidedCompletingRef.current = false
+      return session
+    },
+    [finalizeSession]
+  )
+
   const stopSessionRecording = useCallback(async (): Promise<SavedSession | null> => {
+    if (guidedScan.status === 'running') {
+      return finishGuidedScan('cancelled')
+    }
     return finalizeSession()
-  }, [finalizeSession])
+  }, [finalizeSession, finishGuidedScan, guidedScan.status])
+
+  const startGuidedScan = useCallback(
+    (
+      durationSeconds: number,
+      name = 'Guided Room Scan',
+      recordAudio = false
+    ): boolean => {
+      const duration = clamp(Math.round(durationSeconds), 5, 3600)
+      if (guidedScan.status === 'running') {
+        log('Cannot start a guided scan: one is already running.')
+        return false
+      }
+      const started = startSessionRecording(name, recordAudio)
+      if (!started) return false
+      guidedDeadlineRef.current = Date.now() + duration * 1000
+      setGuidedScan({
+        status: 'running',
+        durationSeconds: duration,
+        elapsedSeconds: 0,
+        sessionId: sessionIdRef.current,
+        name: sessionNameRef.current,
+      })
+      log(`Guided scan started for ${duration}s: "${sessionNameRef.current}".`)
+      return true
+    },
+    [guidedScan.status, log, startSessionRecording]
+  )
+
+  const cancelGuidedScan = useCallback((): void => {
+    if (guidedScan.status !== 'running') return
+    log('Guided scan cancelled.')
+    void finishGuidedScan('cancelled')
+  }, [finishGuidedScan, guidedScan.status, log])
+
+  useEffect(() => {
+    if (guidedScan.status !== 'running') return
+    const timer = window.setInterval(() => {
+      if (!sessionActiveRef.current) {
+        guidedDeadlineRef.current = 0
+        setGuidedScan((previous) => ({ ...previous, status: 'cancelled' }))
+        return
+      }
+      const remainingMs = Math.max(0, guidedDeadlineRef.current - Date.now())
+      const elapsedSeconds = Math.min(
+        guidedScan.durationSeconds,
+        Math.round((guidedScan.durationSeconds - remainingMs / 1000) * 10) / 10
+      )
+      setGuidedScan((previous) =>
+        previous.status === 'running' ? { ...previous, elapsedSeconds } : previous
+      )
+      if (remainingMs <= 0) {
+        void finishGuidedScan('completed')
+      }
+    }, 250)
+    return () => window.clearInterval(timer)
+  }, [finishGuidedScan, guidedScan.durationSeconds, guidedScan.status])
 
   const startBaselineCalibration = useCallback(
     (roomName = 'Room Baseline'): void => {
@@ -681,16 +961,24 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
           averageProfile[bin] = Math.round(averageProfile[bin] / buffer.profiles.length)
         }
 
+        const baselineSampleRate =
+          nodesRef.current?.context.sampleRate ?? sessionSampleRateRef.current
         const baseline: RoomBaseline = {
           id: `baseline-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           createdAt: Date.now(),
-          roomName: roomName.trim() || 'Room Baseline',
+          roomName: cleanDisplayText(roomName, 'Room Baseline', 100),
           ambientRmsDbfs,
           noiseFloorDbfs,
           spectralCentroidHz: Math.round(centroid),
           spectralProfile: averageProfile,
-          sampleRate: nodesRef.current?.context.sampleRate,
+          sampleRate: baselineSampleRate,
           fftSize: settingsRef.current.fftSize,
+          deviceLabel: activeDeviceLabelRef.current,
+          referenceLevelDb: settingsRef.current.referenceLevelDb,
+          profileVersion: SPECTRAL_PROFILE_VERSION,
+          profileBins: averageProfile.length || SPECTRAL_PROFILE_BINS,
+          profileMinHz: SPECTRAL_PROFILE_MIN_HZ,
+          profileMaxHz: Math.min(SPECTRAL_PROFILE_MAX_HZ, baselineSampleRate / 2),
         }
 
         setCurrentBaseline(baseline)
@@ -746,27 +1034,32 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
     (label = 'Manual Event Marker'): void => {
       const now = Date.now()
       const current = metricsRef.current
+      const safeLabel = cleanDisplayText(label, 'Manual Event Marker', 200)
       const event: SoundEvent = {
         id: `manual-${now}-${Math.random().toString(36).slice(2, 8)}`,
         timestamp: now,
         timestampFormatted: new Date(now).toTimeString().split(' ')[0],
         type: 'manual',
-        label,
+        label: safeLabel,
         peakDbfs: current.peakDbfs,
         durationMs: 0,
         confidence: 100,
         dominantHz: current.dominant?.frequencyHz,
       }
       pushEvent(event)
-      log(`Event marked: "${label}"`)
+      log(`Event marked: "${safeLabel}"`)
     },
     [log, pushEvent]
   )
 
   const clearEvents = useCallback((): void => {
     setEvents([])
-    sessionEventsRef.current = []
-  }, [])
+    if (!sessionActiveRef.current) {
+      sessionEventsRef.current = []
+    } else {
+      log('Event feed cleared. Events already captured remain in the active session.')
+    }
+  }, [log])
 
   const dismissSessionSaveNotice = useCallback((): void => {
     setSessionSaveNotice(null)
@@ -778,6 +1071,9 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
     try {
       await saveSessionToDB(session)
       lastFailedSessionRef.current = null
+      clearSessionDraft()
+      setRecoveryDraft(null)
+      recoveryDraftRef.current = null
       notifySessionSaved()
       setSessionSaveNotice({
         kind: 'success',
@@ -790,6 +1086,43 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
       log(`Error: ${message}`)
     }
   }, [log, notifySessionSaved])
+
+  const resumeRecoveryDraft = useCallback(async (): Promise<void> => {
+    const draft = recoveryDraftRef.current
+    if (!draft) return
+    const session: SavedSession = {
+      ...draft.session,
+      recoveredIncomplete: true,
+      audioBlob: undefined,
+      hasAudioRecording: false,
+      audioMimeType: undefined,
+    }
+    try {
+      await saveSessionToDB(session)
+      lastFailedSessionRef.current = null
+      clearSessionDraft()
+      setRecoveryDraft(null)
+      recoveryDraftRef.current = null
+      notifySessionSaved()
+      setSessionSaveNotice({
+        kind: 'success',
+        message: `Recovered session "${session.name}" saved to sessions.`,
+      })
+      log(`Recovered session saved: "${session.name}"`)
+    } catch (error) {
+      const message = describeStorageError(error)
+      setSessionSaveNotice({ kind: 'error', message })
+      log(`Error: ${message}`)
+    }
+  }, [log, notifySessionSaved])
+
+  const discardRecoveryDraft = useCallback((): void => {
+    clearSessionDraft()
+    setRecoveryDraft(null)
+    recoveryDraftRef.current = null
+    setSessionSaveNotice(null)
+    log('Unfinished session checkpoint discarded.')
+  }, [log])
 
   // DSP and metrics update loop (~20 FPS)
   useEffect(() => {
@@ -817,8 +1150,21 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
         const currentRms = computeRMS(buffers.timeDomain)
         const currentPeak = computePeak(buffers.timeDomain)
         const referenceOffset = settingsRef.current.referenceLevelDb
-        const rmsDbfs = clamp(linearToDBFS(currentRms) + referenceOffset, SILENCE_DBFS, 0)
-        const peakDbfs = clamp(linearToDBFS(currentPeak) + referenceOffset, SILENCE_DBFS, 0)
+        const unadjustedRmsDbfs = clamp(linearToDBFS(currentRms), SILENCE_DBFS, 0)
+        const unadjustedPeakDbfs = clamp(linearToDBFS(currentPeak), SILENCE_DBFS, 0)
+        const rmsDbfs = clamp(unadjustedRmsDbfs + referenceOffset, SILENCE_DBFS, 0)
+        const peakDbfs = clamp(unadjustedPeakDbfs + referenceOffset, SILENCE_DBFS, 0)
+        const sessionReferenceOffset = sessionReferenceLevelDbRef.current
+        const sessionRmsDbfs = clamp(
+          unadjustedRmsDbfs + sessionReferenceOffset,
+          SILENCE_DBFS,
+          0
+        )
+        const sessionPeakDbfs = clamp(
+          unadjustedPeakDbfs + sessionReferenceOffset,
+          SILENCE_DBFS,
+          0
+        )
 
         const now = Date.now()
         leqHistoryRef.current.push({ timestamp: now, level: rmsDbfs })
@@ -836,11 +1182,25 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
           )
         )
 
-        const spectralProfile = buildSpectralProfile(buffers.fftBytes, 64)
+        const spectralProfile = buildSpectralProfile(
+          buffers.fftBytes,
+          SPECTRAL_PROFILE_BINS,
+          sampleRate,
+          analyser.fftSize
+        )
         const baseline = currentBaselineRef.current
-        const profileDrift = baseline
-          ? computeProfileDrift(spectralProfile, baseline.spectralProfile)
-          : 0
+        const baselineCompatibility = baseline
+          ? getBaselineCompatibility(baseline, {
+              sampleRate,
+              fftSize: analyser.fftSize,
+              referenceLevelDb: referenceOffset,
+            })
+          : null
+        const profileDriftStatus = baselineCompatibility?.driftStatus ?? 'none'
+        const profileDrift =
+          baseline && profileDriftStatus !== 'unsupported'
+            ? computeProfileDrift(spectralProfile, baseline.spectralProfile)
+            : 0
 
         const dominant = findDominantFrequency(buffers.fftDb, sampleRate, analyser.fftSize)
         const topPeaks = findTopPeaks(buffers.fftDb, sampleRate, analyser.fftSize)
@@ -867,8 +1227,8 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
 
         if (sessionActiveRef.current) {
           sessionAccumulatorRef.current.addSample({
-            rmsDbfs,
-            peakDbfs,
+            rmsDbfs: sessionRmsDbfs,
+            peakDbfs: sessionPeakDbfs,
             dominantHz: dominant?.frequencyHz ?? null,
             spectralCentroidHz,
             spectralFlatness,
@@ -895,6 +1255,7 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
           lowHighRatio,
           stableHumHz,
           profileDrift,
+          profileDriftStatus,
           isClipping,
           signalHealth,
         }
@@ -913,10 +1274,11 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
         if (detectedEvent) pushEvent(detectedEvent)
 
         if (baseline && !isCalibratingBaselineRef.current) {
+          const baselineReferenceOffset = baseline.referenceLevelDb ?? 0
           const ambientChange = ambientDetectorRef.current.evaluate(
             now,
-            rmsDbfs,
-            baseline.ambientRmsDbfs,
+            unadjustedRmsDbfs,
+            baseline.ambientRmsDbfs - baselineReferenceOffset,
             spectralCentroidHz,
             baseline.spectralCentroidHz,
             profileDrift
@@ -959,12 +1321,32 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
           setSessionDurationSec(offsetSec)
           sessionTimelineRef.current.push({
             timeOffsetSec: Math.round(offsetSec * 100) / 100,
-            rmsDbfs: round1(rmsDbfs),
-            peakDbfs: round1(peakDbfs),
+            rmsDbfs: round1(sessionRmsDbfs),
+            peakDbfs: round1(sessionPeakDbfs),
             dominantHz: dominant?.frequencyHz || 0,
             spectralCentroidHz,
-            noiseFloorDbfs,
+            noiseFloorDbfs: round1(
+              clamp(
+                noiseFloorDbfs + sessionReferenceOffset - referenceOffset,
+                SILENCE_DBFS,
+                0
+              )
+            ),
           })
+
+          if (sessionTimelineRef.current.length > MAX_SESSION_TIMELINE_POINTS) {
+            const reduced = downsampleTimeline(
+              sessionTimelineRef.current,
+              MAX_SESSION_TIMELINE_POINTS
+            )
+            sessionTimelineRef.current = reduced.points
+            sessionTimelineDownsampledRef.current = true
+          }
+
+          if (now - lastDraftSavedAtRef.current > 5000) {
+            lastDraftSavedAtRef.current = now
+            checkpointSession(false)
+          }
         }
       }
 
@@ -973,7 +1355,7 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
 
     animationId = requestAnimationFrame(analysisLoop)
     return () => cancelAnimationFrame(animationId)
-  }, [analyser, status, sampleRate, pushEvent])
+  }, [analyser, status, sampleRate, pushEvent, checkpointSession])
 
   // Enumerate devices on mount, load persisted baselines and watch hot-plugging.
   useEffect(() => {
@@ -1045,6 +1427,8 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
     sessionDurationSec,
     sessionName,
     sessionSaveNotice,
+    recoveryDraft,
+    guidedScan,
     rawAudioSupported: isSessionAudioRecordingSupported(),
     setSessionName,
     selectDevice,
@@ -1057,6 +1441,8 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
     updateSettings,
     startSessionRecording,
     stopSessionRecording,
+    startGuidedScan,
+    cancelGuidedScan,
     startBaselineCalibration,
     selectBaseline,
     deleteBaseline,
@@ -1064,5 +1450,7 @@ export function useAudioAnalyzer(options: UseAudioAnalyzerOptions = {}) {
     clearEvents,
     dismissSessionSaveNotice,
     retryLastSessionSave,
+    resumeRecoveryDraft,
+    discardRecoveryDraft,
   }
 }

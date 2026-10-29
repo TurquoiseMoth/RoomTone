@@ -1,5 +1,5 @@
 import type { AudioSettings, PanelVisibility } from '../types/audio'
-import { DEFAULT_SETTINGS } from '../hooks/useAudioAnalyzer'
+import { DEFAULT_PANEL_VISIBILITY, DEFAULT_SETTINGS } from '../lib/preferences'
 import Icon from './Icon'
 import { useDialogFocus } from '../hooks/useDialogFocus'
 
@@ -25,14 +25,7 @@ export default function AnalysisSettings({
 
   const handleResetDefaults = () => {
     onUpdateSettings(DEFAULT_SETTINGS)
-    onUpdatePanelVisibility({
-      waveform: true,
-      spectrum: true,
-      spectrogram: true,
-      meter: true,
-      patterns: true,
-      diagnostics: true,
-    })
+    onUpdatePanelVisibility(DEFAULT_PANEL_VISIBILITY)
   }
 
   return (

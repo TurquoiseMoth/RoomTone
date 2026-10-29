@@ -12,27 +12,24 @@ import MessagesLog from './components/MessagesLog'
 import Icon from './components/Icon'
 import { useAudioAnalyzer } from './hooks/useAudioAnalyzer'
 import { usePwaStatus } from './hooks/usePwaStatus'
+import { loadPreferences, savePreferences } from './lib/preferences'
 import type { ViewMode, PanelVisibility } from './types/audio'
 
 function App() {
+  const [initialPreferences] = useState(loadPreferences)
   const [messages, setMessages] = useState<string[]>([
     'RoomTone acoustic engine initialized.',
-    'Awaiting microphone activation. Offline ready.',
+    'Offline mode is available after the application shell is cached.',
   ])
 
-  const [viewMode, setViewMode] = useState<ViewMode>('multi')
+  const [viewMode, setViewMode] = useState<ViewMode>(initialPreferences.viewMode)
   const [isSettingsOpen, setIsSettingsOpen] = useState(false)
   const [isFullscreen, setIsFullscreen] = useState(false)
 
   // Configurable visibility of panels in Multi-View mode
-  const [panelVisibility, setPanelVisibility] = useState<PanelVisibility>({
-    waveform: true,
-    spectrum: true,
-    spectrogram: true,
-    meter: true,
-    patterns: true,
-    diagnostics: true,
-  })
+  const [panelVisibility, setPanelVisibility] = useState<PanelVisibility>(
+    initialPreferences.panelVisibility
+  )
 
   const handleLog = useCallback((msg: string) => {
     setMessages((prev) => [...prev.slice(-99), msg])
@@ -58,6 +55,8 @@ function App() {
     isCalibratingBaseline,
     isRecordingSession,
     sessionSaveNotice,
+    recoveryDraft,
+    guidedScan,
     rawAudioSupported,
     sessionDurationSec,
     sessionName,
@@ -72,6 +71,8 @@ function App() {
     updateSettings,
     startSessionRecording,
     stopSessionRecording,
+    startGuidedScan,
+    cancelGuidedScan,
     startBaselineCalibration,
     selectBaseline,
     deleteBaseline,
@@ -79,19 +80,36 @@ function App() {
     clearEvents,
     dismissSessionSaveNotice,
     retryLastSessionSave,
+    resumeRecoveryDraft,
+    discardRecoveryDraft,
   } = useAudioAnalyzer({
     onLog: handleLog,
+    settings: initialPreferences.settings,
   })
 
   const isListening = status === 'active' || status === 'paused'
   const pwa = usePwaStatus()
   const offlineReadyLoggedRef = useRef(false)
+  const preferenceWarningLoggedRef = useRef(false)
+  const canApplyPwaUpdate = !isRecordingSession && !recoveryDraft
 
   useEffect(() => {
     if (!pwa.isOfflineReady || offlineReadyLoggedRef.current) return
     offlineReadyLoggedRef.current = true
-    handleLog('Offline application shell ready. Relaunch will work without a network connection.')
+    handleLog('Offline application shell verified. Relaunch will work without a network connection.')
   }, [pwa.isOfflineReady, handleLog])
+
+  useEffect(() => {
+    const saved = savePreferences({
+      settings,
+      viewMode,
+      panelVisibility,
+    })
+    if (!saved && !preferenceWarningLoggedRef.current) {
+      preferenceWarningLoggedRef.current = true
+      handleLog('Warning: Display preferences could not be saved in this browser.')
+    }
+  }, [settings, viewMode, panelVisibility, handleLog])
 
   const toggleFullscreen = () => {
     if (document.fullscreenElement) {
@@ -384,8 +402,11 @@ function App() {
               rawAudioSupported={rawAudioSupported}
               sessionDurationSec={sessionDurationSec}
               sessionName={sessionName}
+              guidedScan={guidedScan}
               onStartRecording={startSessionRecording}
               onStopRecording={stopSessionRecording}
+              onStartGuidedScan={startGuidedScan}
+              onCancelGuidedScan={cancelGuidedScan}
               onSetSessionName={setSessionName}
             />
           </div>
@@ -395,10 +416,40 @@ function App() {
       {/* 3. Session save notification */}
       {pwa.updateAvailable && (
         <div className="pwa-update-banner" role="status" aria-live="polite">
-          <span>A newer RoomTone application shell is ready.</span>
-          <button className="text-link-btn" onClick={pwa.applyUpdate}>
+          <span>
+            {canApplyPwaUpdate
+              ? 'A newer RoomTone application shell is ready.'
+              : 'A RoomTone update is ready. Finish recording and resolve unsaved session data before updating.'}
+          </span>
+          <button
+            className="text-link-btn"
+            onClick={pwa.applyUpdate}
+            disabled={!canApplyPwaUpdate}
+            title={
+              canApplyPwaUpdate
+                ? 'Apply the update and reload'
+                : 'Updates are deferred while recording or recovering session data'
+            }
+          >
             UPDATE AND RELOAD
           </button>
+        </div>
+      )}
+
+      {recoveryDraft && (
+        <div className="session-toast recovery-toast toast-warning" role="status" aria-live="polite">
+          <span className="session-toast-message">
+            Unfinished session “{recoveryDraft.session.name}” recovered from{' '}
+            {new Date(recoveryDraft.updatedAt).toLocaleString()}. Raw audio was not recoverable.
+          </span>
+          <div className="session-toast-actions">
+            <button className="text-link-btn" onClick={() => void resumeRecoveryDraft()}>
+              SAVE TO SESSIONS
+            </button>
+            <button className="text-link-btn" onClick={discardRecoveryDraft}>
+              DISCARD
+            </button>
+          </div>
         </div>
       )}
 

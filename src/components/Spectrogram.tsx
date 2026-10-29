@@ -232,8 +232,10 @@ export default function Spectrogram({
     const handleResize = () => {
       const rect = canvas.getBoundingClientRect()
       const dpr = window.devicePixelRatio || 1
-      canvas.width = Math.max(1, Math.floor(rect.width * dpr))
-      canvas.height = Math.max(1, Math.floor(rect.height * dpr))
+      const targetWidth = Math.max(1, Math.floor(rect.width * dpr))
+      const targetHeight = Math.max(1, Math.floor(rect.height * dpr))
+      if (canvas.width !== targetWidth) canvas.width = targetWidth
+      if (canvas.height !== targetHeight) canvas.height = targetHeight
     }
 
     handleResize()

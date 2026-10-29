@@ -9,6 +9,13 @@ interface ServiceWorkerRegistrationWithInstalling extends ServiceWorkerRegistrat
   installing: ServiceWorker | null
 }
 
+interface CacheStatusMessage {
+  type: 'CACHE_STATUS'
+  cacheName: string
+  ready: boolean
+  missing: string[]
+}
+
 export interface PwaStatus {
   isSupported: boolean
   isOnline: boolean
@@ -22,6 +29,27 @@ export interface PwaStatus {
 
 function swSupported(): boolean {
   return typeof navigator !== 'undefined' && 'serviceWorker' in navigator
+}
+
+function checkCacheStatus(registration: ServiceWorkerRegistration): Promise<boolean> {
+  const worker = registration.active || navigator.serviceWorker.controller
+  if (!worker) return Promise.resolve(false)
+
+  return new Promise((resolve) => {
+    const channel = new MessageChannel()
+    const timeout = window.setTimeout(() => {
+      channel.port1.close()
+      resolve(false)
+    }, 3000)
+    channel.port1.onmessage = (event: MessageEvent<CacheStatusMessage>) => {
+      window.clearTimeout(timeout)
+      channel.port1.close()
+      resolve(
+        event.data?.type === 'CACHE_STATUS' ? Boolean(event.data.ready) : false
+      )
+    }
+    worker.postMessage({ type: 'GET_CACHE_STATUS' }, [channel.port2])
+  })
 }
 
 export function usePwaStatus(): PwaStatus {
@@ -88,6 +116,11 @@ export function usePwaStatus(): PwaStatus {
         if (disposed) return
         registrationRef.current = registration
         markWaiting(registration)
+        if (registration.active && navigator.serviceWorker.controller) {
+          void checkCacheStatus(registration).then((ready) => {
+            if (!disposed) setIsOfflineReady(ready)
+          })
+        }
 
         registration.addEventListener('updatefound', () => {
           const installing = (registration as ServiceWorkerRegistrationWithInstalling).installing
@@ -111,12 +144,20 @@ export function usePwaStatus(): PwaStatus {
     }
 
     const handleControllerChange = () => {
-      setIsOfflineReady(true)
+      const registration = registrationRef.current
       setUpdateAvailable(false)
-      if (reloadOnControllerChangeRef.current) {
-        reloadOnControllerChangeRef.current = false
-        window.location.reload()
+      if (!registration) {
+        setIsOfflineReady(false)
+        return
       }
+      void checkCacheStatus(registration).then((ready) => {
+        if (disposed) return
+        setIsOfflineReady(ready)
+        if (reloadOnControllerChangeRef.current) {
+          reloadOnControllerChangeRef.current = false
+          window.location.reload()
+        }
+      })
     }
 
     navigator.serviceWorker.addEventListener('controllerchange', handleControllerChange)
@@ -126,7 +167,11 @@ export function usePwaStatus(): PwaStatus {
         if (existing) {
           registrationRef.current = existing
           markWaiting(existing)
-          if (existing.active) setIsOfflineReady(true)
+          if (existing.active) {
+            void checkCacheStatus(existing).then((ready) => {
+              if (!disposed) setIsOfflineReady(ready)
+            })
+          }
         }
       })
       .catch(() => {})

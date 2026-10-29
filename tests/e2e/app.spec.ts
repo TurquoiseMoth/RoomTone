@@ -260,3 +260,45 @@ test('keeps active controls reachable without horizontal overflow at four widths
   )
   expect(sessionsOverflow).toBeLessThanOrEqual(1)
 })
+
+test('persists view mode and analysis settings across page reload', async ({ page }) => {
+  await openApp(page)
+
+  // Switch to Spectrum view
+  await page.getByRole('button', { name: 'SPECTRUM', exact: true }).click()
+  await expect(page.locator('.spectrum-panel')).toBeVisible()
+
+  // Open settings and change FFT resolution to 1024
+  await page.getByTitle('Analysis settings & display options').click()
+  await page.locator('#fft-resolution').selectOption('1024')
+  await page.getByRole('button', { name: 'Close analysis settings' }).click()
+
+  // Reload the page
+  await page.reload()
+
+  // View mode SPECTRUM should still be active
+  await expect(page.locator('.spectrum-panel')).toBeVisible()
+
+  // Settings should still have FFT resolution 1024
+  await page.getByTitle('Analysis settings & display options').click()
+  await expect(page.locator('#fft-resolution')).toHaveValue('1024')
+  await page.getByRole('button', { name: 'Close analysis settings' }).click()
+})
+
+test('runs a guided scan and supports cancellation', async ({ page }) => {
+  await openApp(page)
+  await startCapture(page)
+
+  await page.getByRole('button', { name: 'SESSIONS', exact: true }).click()
+  await page.locator('.guided-duration-select').selectOption('30')
+  await page.getByRole('button', { name: 'GUIDED SCAN' }).click()
+
+  // Guided scan banner should be visible
+  await expect(page.locator('.guided-scan-banner')).toBeVisible()
+  await expect(page.locator('.guided-scan-banner')).toContainText('GUIDED SCAN')
+
+  // Cancel the scan
+  await page.getByRole('button', { name: 'CANCEL SCAN' }).click()
+  await expect(page.locator('.guided-scan-banner')).not.toBeVisible()
+})
+

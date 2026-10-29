@@ -1,5 +1,12 @@
 /** IndexedDB persistence for sessions and room baselines, plus export helpers. */
 
+import { normalizeRoomBaseline } from './baselines'
+import {
+  BACKUP_FORMAT,
+  BACKUP_VERSION,
+  createBackup,
+  type RoomToneBackup,
+} from './backup'
 import { normalizeSavedSession, sortSessionsByCreatedAt } from './session'
 import type { RoomBaseline, SavedSession } from '../types/audio'
 
@@ -180,11 +187,93 @@ export async function saveBaselineToDB(baseline: RoomBaseline): Promise<void> {
 
 export async function getAllBaselines(): Promise<RoomBaseline[]> {
   const baselines = await getAllRecords<RoomBaseline>(BASELINE_STORE)
-  return [...baselines].sort((a, b) => b.createdAt - a.createdAt)
+  return baselines
+    .map((baseline) => normalizeRoomBaseline(baseline))
+    .sort((a, b) => b.createdAt - a.createdAt)
 }
 
 export async function deleteBaselineFromDB(id: string): Promise<void> {
   await deleteRecord(BASELINE_STORE, id)
+}
+
+export interface ImportResult {
+  sessionsImported: number
+  sessionsSkipped: number
+  baselinesImported: number
+  baselinesSkipped: number
+}
+
+export type ImportConflictBehavior = 'skip' | 'overwrite'
+
+/** Imports sessions and baselines atomically; raw audio is never present in backups. */
+export function importBackupRecords(
+  sessions: readonly SavedSession[],
+  baselines: readonly RoomBaseline[],
+  conflict: ImportConflictBehavior
+): Promise<ImportResult> {
+  return withDatabase(
+    (database) =>
+      new Promise<ImportResult>((resolve, reject) => {
+        const transaction = database.transaction(
+          [SESSION_STORE, BASELINE_STORE],
+          'readwrite'
+        )
+        const sessionStore = transaction.objectStore(SESSION_STORE)
+        const baselineStore = transaction.objectStore(BASELINE_STORE)
+        const result: ImportResult = {
+          sessionsImported: 0,
+          sessionsSkipped: 0,
+          baselinesImported: 0,
+          baselinesSkipped: 0,
+        }
+
+        const importRecord = <T extends { id: string }>(
+          store: IDBObjectStore,
+          record: T,
+          importedKey: 'sessionsImported' | 'baselinesImported',
+          skippedKey: 'sessionsSkipped' | 'baselinesSkipped'
+        ) => {
+          const existing = store.get(record.id)
+          existing.onerror = () =>
+            reject(existing.error ?? new Error('Could not check for an existing record.'))
+          existing.onsuccess = () => {
+            if (existing.result && conflict === 'skip') {
+              result[skippedKey]++
+              return
+            }
+            const write = store.put(record)
+            write.onerror = () =>
+              reject(write.error ?? new Error('Could not import the record.'))
+            write.onsuccess = () => {
+              result[importedKey]++
+            }
+          }
+        }
+
+        for (const session of sessions) {
+          importRecord(
+            sessionStore,
+            normalizeSavedSession(session),
+            'sessionsImported',
+            'sessionsSkipped'
+          )
+        }
+        for (const baseline of baselines) {
+          importRecord(
+            baselineStore,
+            normalizeRoomBaseline(baseline),
+            'baselinesImported',
+            'baselinesSkipped'
+          )
+        }
+
+        transaction.oncomplete = () => resolve(result)
+        transaction.onerror = () =>
+          reject(transaction.error ?? new Error('The import transaction failed.'))
+        transaction.onabort = () =>
+          reject(transaction.error ?? new Error('The import transaction was aborted.'))
+      })
+  )
 }
 
 export async function getStorageEstimate(): Promise<{ usage: number; quota: number } | null> {
@@ -276,16 +365,20 @@ export function exportSessionAudio(session: SavedSession): void {
   if (!session.audioBlob || session.audioBlob.size === 0) {
     throw new Error('This session has no stored raw audio recording.')
   }
-  const extension = audioExtensionForMimeType(session.audioMimeType || session.audioBlob.type)
+  const safeSession = normalizeSavedSession(session)
+  const extension = audioExtensionForMimeType(safeSession.audioMimeType || session.audioBlob.type)
   triggerDownload(
     session.audioBlob,
-    `${sanitizeFilename(session.name)}-${new Date(session.createdAt).toISOString().slice(0, 19).replace(/[:T]/g, '-')}.${extension}`
+    `${sanitizeFilename(safeSession.name)}-${new Date(safeSession.createdAt).toISOString().slice(0, 19).replace(/[:T]/g, '-')}.${extension}`
   )
 }
 
 export function exportSessionAsJSON(session: SavedSession): void {
-  const { audioBlob: _audioBlob, ...metadata } = session
+  const safeSession = normalizeSavedSession(session)
+  const { audioBlob: _audioBlob, ...metadata } = safeSession
   const payload = {
+    format: 'roomtone-session',
+    version: 1,
     ...metadata,
     exportedAt: new Date().toISOString(),
     audioIncluded: false,
@@ -295,7 +388,34 @@ export function exportSessionAsJSON(session: SavedSession): void {
   }
   triggerDownload(
     new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }),
-    `${sanitizeFilename(session.name)}-session.json`
+    `${sanitizeFilename(safeSession.name)}-session.json`
+  )
+}
+
+export function exportBackupJSON(
+  sessions: readonly SavedSession[],
+  baselines: readonly RoomBaseline[],
+  now = Date.now()
+): void {
+  const backup = createBackup(sessions, baselines, now)
+  const date = new Date(now).toISOString().slice(0, 19).replace(/[:T]/g, '-')
+  triggerDownload(
+    new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }),
+    `roomtone-backup-${date}.json`
+  )
+}
+
+export function exportBackupForDownload(backup: RoomToneBackup): void {
+  if (
+    backup.format !== BACKUP_FORMAT ||
+    backup.version !== BACKUP_VERSION
+  ) {
+    throw new Error('The backup format is invalid.')
+  }
+  const date = new Date(backup.exportedAt).toISOString().slice(0, 19).replace(/[:T]/g, '-')
+  triggerDownload(
+    new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }),
+    `roomtone-backup-${date}.json`
   )
 }
 
@@ -307,6 +427,7 @@ function csvCell(value: string | number): string {
 }
 
 export function buildSessionCSV(session: SavedSession): string {
+  const safeSession = normalizeSavedSession(session)
   const header = [
     'section',
     'time_offset_sec',
@@ -325,19 +446,19 @@ export function buildSessionCSV(session: SavedSession): string {
     [
       'summary',
       '',
-      new Date(session.createdAt).toISOString(),
-      session.metricsSummary.avgDbfs,
-      session.metricsSummary.peakDbfs,
-      session.metricsSummary.dominantHz,
-      session.metricsSummary.spectralCentroidHz,
-      session.metricsSummary.noiseFloorDbfs,
+      new Date(safeSession.createdAt).toISOString(),
+      safeSession.metricsSummary.avgDbfs,
+      safeSession.metricsSummary.peakDbfs,
+      safeSession.metricsSummary.dominantHz,
+      safeSession.metricsSummary.spectralCentroidHz,
+      safeSession.metricsSummary.noiseFloorDbfs,
       '',
-      `Leq ${session.metricsSummary.leqDbfs} dBFS; samples ${session.metricsSummary.sampleCount}`,
+      `Leq ${safeSession.metricsSummary.leqDbfs} dBFS; samples ${safeSession.metricsSummary.sampleCount}`,
       '',
     ],
   ]
 
-  for (const point of session.timeline) {
+  for (const point of safeSession.timeline) {
     rows.push([
       'timeline',
       point.timeOffsetSec,
@@ -353,7 +474,7 @@ export function buildSessionCSV(session: SavedSession): string {
     ])
   }
 
-  for (const event of session.events) {
+  for (const event of safeSession.events) {
     rows.push([
       'event',
       event.timeOffsetSec ?? '',
@@ -373,8 +494,9 @@ export function buildSessionCSV(session: SavedSession): string {
 }
 
 export function exportSessionAsCSV(session: SavedSession): void {
+  const safeSession = normalizeSavedSession(session)
   triggerDownload(
-    new Blob(['\uFEFF', buildSessionCSV(session)], { type: 'text/csv;charset=utf-8' }),
-    `${sanitizeFilename(session.name)}-session.csv`
+    new Blob(['\uFEFF', buildSessionCSV(safeSession)], { type: 'text/csv;charset=utf-8' }),
+    `${sanitizeFilename(safeSession.name)}-session.csv`
   )
 }

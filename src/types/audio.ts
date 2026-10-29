@@ -60,6 +60,7 @@ export interface AcousticMetrics {
   lowHighRatio: number // Ratio of bass (<500Hz) to treble (>2kHz) energy
   stableHumHz: number | null // E.g., 50Hz, 60Hz or 120Hz mains/fan hum
   profileDrift: number // 0..100 mean difference from the selected baseline profile
+  profileDriftStatus: 'none' | 'comparable' | 'approximate' | 'unsupported'
   isClipping: boolean
   signalHealth: SignalHealth
 }
@@ -95,6 +96,12 @@ export interface RoomBaseline {
   spectralProfile: number[] // Byte-scaled profile snapshot (0..255)
   sampleRate?: number
   fftSize?: number
+  deviceLabel?: string
+  referenceLevelDb?: number
+  profileVersion?: number
+  profileBins?: number
+  profileMinHz?: number
+  profileMaxHz?: number
 }
 
 export interface SessionTimelinePoint {
@@ -128,6 +135,13 @@ export interface SavedSession {
   deviceLabel: string
   sampleRate: number
   fftSize: number
+  referenceLevelDb?: number // Relative trim applied to stored levels; never dB SPL calibration
+  capturedDurationSeconds?: number // Time spent actively analysing, excluding pauses
+  pausedDurationSeconds?: number
+  timelineCoverageSeconds?: number // Span of the saved timeline; can exceed captured time when paused
+  timelineDownsampled?: boolean
+  eventsDropped?: number
+  recoveredIncomplete?: boolean
   metricsSummary: SessionSummary
   timeline: SessionTimelinePoint[]
   events: SoundEvent[]
@@ -140,6 +154,14 @@ export interface SessionSaveNotice {
   kind: 'success' | 'warning' | 'error'
   message: string
   canRetry?: boolean
+}
+
+export interface GuidedScanState {
+  status: 'idle' | 'running' | 'completed' | 'cancelled'
+  durationSeconds: number
+  elapsedSeconds: number
+  sessionId: string | null
+  name: string
 }
 
 export type ViewMode =

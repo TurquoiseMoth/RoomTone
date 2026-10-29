@@ -9,6 +9,7 @@ import {
   formatBytes,
   getAllBaselines,
   getAllSessions,
+  importBackupRecords,
   saveBaselineToDB,
   saveSessionToDB,
 } from './storage'
@@ -201,5 +202,28 @@ describe('CSV export safety', () => {
     expect(csv).not.toContain(',=HYPERLINK')
     expect(csv).toContain(`"'=HYPERLINK(""https://example.test/"")"`)
     expect(csv).toContain(`"'  +SUM(1,1)"`)
+  })
+})
+
+describe('backup import', () => {
+  it('imports atomically and skips or overwrites duplicate IDs', async () => {
+    await saveSessionToDB(session('existing', 50))
+    const skipped = await importBackupRecords(
+      [session('existing', 50), session('imported', 60)],
+      [baseline('import-baseline', 300)],
+      'skip'
+    )
+    expect(skipped.sessionsSkipped).toBe(1)
+    expect(skipped.sessionsImported).toBe(1)
+    expect(skipped.baselinesImported).toBe(1)
+
+    const overwritten = await importBackupRecords(
+      [{ ...session('existing', 50), name: 'Overwritten' }],
+      [],
+      'overwrite'
+    )
+    expect(overwritten.sessionsImported).toBe(1)
+    const sessions = await getAllSessions()
+    expect(sessions.find((entry) => entry.id === 'existing')?.name).toBe('Overwritten')
   })
 })

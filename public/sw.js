@@ -1,16 +1,53 @@
 const CACHE_PREFIX = 'roomtone-shell-'
 const CACHE_NAME = `${CACHE_PREFIX}__BUILD_HASH__`
 const PRECACHE_ASSETS = __PRECACHE_ASSETS__
+const OPTIONAL_PRECACHE = new Set([
+  '/favicon.svg',
+  '/icon-192.png',
+  '/icon-512.png',
+  '/icon-maskable-512.png',
+  '/apple-touch-icon.png',
+])
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches
-      .open(CACHE_NAME)
-      .then((cache) => cache.addAll(PRECACHE_ASSETS))
-      .then(() => {
-        if (!self.registration.active) return self.skipWaiting()
-        return undefined
-      })
+    (async () => {
+      const cache = await caches.open(CACHE_NAME)
+      const failures = []
+      await Promise.all(
+        PRECACHE_ASSETS.map(async (asset) => {
+          try {
+            const response = await fetch(
+              new Request(asset, { cache: 'reload' })
+            )
+            if (!response || response.status !== 200) {
+              throw new Error(`HTTP ${response ? response.status : 'network error'}`)
+            }
+            await cache.put(asset, response)
+          } catch (error) {
+            failures.push({ asset, error })
+          }
+        })
+      )
+      const requiredFailures = failures.filter(
+        (failure) => !OPTIONAL_PRECACHE.has(failure.asset)
+      )
+      if (requiredFailures.length > 0) {
+        throw new Error(
+          `Essential offline assets failed to cache: ${requiredFailures
+            .map((failure) => failure.asset)
+            .join(', ')}`
+        )
+      }
+      if (failures.length > 0) {
+        console.warn(
+          'RoomTone optional assets were not cached:',
+          failures.map((failure) => failure.asset)
+        )
+      }
+      if (!self.registration.active) return self.skipWaiting()
+      return undefined
+    })()
   )
 })
 
@@ -29,9 +66,50 @@ self.addEventListener('activate', (event) => {
   )
 })
 
+async function getCacheStatus() {
+  if (!(await caches.has(CACHE_NAME))) {
+    return {
+      type: 'CACHE_STATUS',
+      cacheName: CACHE_NAME,
+      ready: false,
+      missing: [...PRECACHE_ASSETS],
+    }
+  }
+  const cache = await caches.open(CACHE_NAME)
+  const keys = await cache.keys()
+  const cachedPaths = new Set(
+    keys.map((request) => new URL(request.url).pathname)
+  )
+  const missing = PRECACHE_ASSETS.filter(
+    (asset) => !cachedPaths.has(new URL(asset, self.location.origin).pathname)
+  )
+  return {
+    type: 'CACHE_STATUS',
+    cacheName: CACHE_NAME,
+    ready: missing.length === 0,
+    missing,
+  }
+}
+
 self.addEventListener('message', (event) => {
   if (event.data?.type === 'SKIP_WAITING') {
     self.skipWaiting()
+    return
+  }
+  if (event.data?.type === 'GET_CACHE_STATUS' && event.ports[0]) {
+    const port = event.ports[0]
+    event.waitUntil(
+      getCacheStatus()
+        .then((status) => port.postMessage(status))
+        .catch(() =>
+          port.postMessage({
+            type: 'CACHE_STATUS',
+            cacheName: CACHE_NAME,
+            ready: false,
+            missing: [...PRECACHE_ASSETS],
+          })
+        )
+    )
   }
 })
 

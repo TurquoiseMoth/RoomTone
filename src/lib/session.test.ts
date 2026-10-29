@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   SessionAccumulator,
+  downsampleTimeline,
   makeSessionId,
   normalizeSavedSession,
   sessionDurationSeconds,
@@ -214,5 +215,21 @@ describe('persisted session normalization', () => {
     expect(normalized.metricsSummary).toEqual(session.metricsSummary)
     expect(normalized.hasAudioRecording).toBe(true)
     expect(normalized.audioBlob).toBe(audioBlob)
+  })
+})
+
+describe('timeline retention', () => {
+  it('downsamples large timelines while preserving endpoints', () => {
+    const points = Array.from({ length: 200 }, (_, index) => ({
+      timeOffsetSec: index / 4,
+      rmsDbfs: -40,
+      peakDbfs: -30,
+      dominantHz: 100,
+    }))
+    const result = downsampleTimeline(points, 50)
+    expect(result.downsampled).toBe(true)
+    expect(result.points.length).toBeLessThanOrEqual(51)
+    expect(result.points[0]).toEqual(points[0])
+    expect(result.points[result.points.length - 1]).toEqual(points[points.length - 1])
   })
 })

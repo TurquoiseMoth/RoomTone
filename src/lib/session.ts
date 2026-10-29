@@ -1,11 +1,13 @@
 /** Pure helpers for recording-scoped statistics and session identity. */
 
 import { SILENCE_DBFS, clamp } from './dsp'
+import { cleanDisplayText } from './text'
 import type {
   SessionSummary,
   SessionTimelinePoint,
   SavedSession,
   SoundEvent,
+  SoundEventType,
 } from '../types/audio'
 
 const HISTOGRAM_MIN_DB = -100
@@ -13,6 +15,18 @@ const HISTOGRAM_MAX_DB = 0
 const HISTOGRAM_BIN_DB = 0.5
 const HISTOGRAM_BINS =
   Math.round((HISTOGRAM_MAX_DB - HISTOGRAM_MIN_DB) / HISTOGRAM_BIN_DB) + 1
+
+export const MAX_SESSION_TIMELINE_POINTS = 20_000
+export const MAX_SESSION_EVENTS = 5_000
+
+const EVENT_TYPES: readonly SoundEventType[] = [
+  'transient',
+  'sustained',
+  'periodic',
+  'speech-like',
+  'ambient-change',
+  'manual',
+]
 
 export interface SessionSample {
   rmsDbfs: number
@@ -168,23 +182,53 @@ export function normalizeSessionSummary(
   sampleFallback = 0
 ): SessionSummary {
   const source = raw ?? {}
-  const avgDbfs = Number.isFinite(source.avgDbfs) ? Number(source.avgDbfs) : SILENCE_DBFS
+  const avgDbfs = clamp(
+    Number.isFinite(source.avgDbfs) ? Number(source.avgDbfs) : SILENCE_DBFS,
+    SILENCE_DBFS,
+    0
+  )
+  const minDbfs = clamp(
+    Number.isFinite(source.minDbfs) ? Number(source.minDbfs) : avgDbfs,
+    SILENCE_DBFS,
+    0
+  )
+  const maxDbfs = clamp(
+    Number.isFinite(source.maxDbfs) ? Number(source.maxDbfs) : avgDbfs,
+    SILENCE_DBFS,
+    0
+  )
   return {
-    minDbfs: Number.isFinite(source.minDbfs) ? Number(source.minDbfs) : avgDbfs,
-    maxDbfs: Number.isFinite(source.maxDbfs) ? Number(source.maxDbfs) : avgDbfs,
-    peakDbfs: Number.isFinite(source.peakDbfs) ? Number(source.peakDbfs) : avgDbfs,
+    minDbfs: Math.min(minDbfs, maxDbfs),
+    maxDbfs: Math.max(minDbfs, maxDbfs),
+    peakDbfs: clamp(
+      Number.isFinite(source.peakDbfs) ? Number(source.peakDbfs) : avgDbfs,
+      SILENCE_DBFS,
+      0
+    ),
     avgDbfs,
-    leqDbfs: Number.isFinite(source.leqDbfs) ? Number(source.leqDbfs) : avgDbfs,
-    noiseFloorDbfs: Number.isFinite(source.noiseFloorDbfs)
-      ? Number(source.noiseFloorDbfs)
-      : avgDbfs,
-    dominantHz: Number.isFinite(source.dominantHz) ? Number(source.dominantHz) : 0,
-    spectralCentroidHz: Number.isFinite(source.spectralCentroidHz)
-      ? Number(source.spectralCentroidHz)
-      : 0,
-    spectralFlatness: Number.isFinite(source.spectralFlatness)
-      ? Number(source.spectralFlatness)
-      : 0,
+    leqDbfs: clamp(
+      Number.isFinite(source.leqDbfs) ? Number(source.leqDbfs) : avgDbfs,
+      SILENCE_DBFS,
+      0
+    ),
+    noiseFloorDbfs: clamp(
+      Number.isFinite(source.noiseFloorDbfs) ? Number(source.noiseFloorDbfs) : avgDbfs,
+      SILENCE_DBFS,
+      0
+    ),
+    dominantHz: Math.max(
+      0,
+      Number.isFinite(source.dominantHz) ? Number(source.dominantHz) : 0
+    ),
+    spectralCentroidHz: Math.max(
+      0,
+      Number.isFinite(source.spectralCentroidHz) ? Number(source.spectralCentroidHz) : 0
+    ),
+    spectralFlatness: clamp(
+      Number.isFinite(source.spectralFlatness) ? Number(source.spectralFlatness) : 0,
+      0,
+      1
+    ),
     sampleCount:
       Number.isFinite(source.sampleCount) && Number(source.sampleCount) >= 0
         ? Math.floor(Number(source.sampleCount))
@@ -195,14 +239,27 @@ export function normalizeSessionSummary(
 function normalizeTimelinePoint(point: SessionTimelinePoint): SessionTimelinePoint | null {
   if (!point || !Number.isFinite(point.timeOffsetSec) || point.timeOffsetSec < 0) return null
   return {
-    timeOffsetSec: point.timeOffsetSec,
-    rmsDbfs: Number.isFinite(point.rmsDbfs) ? point.rmsDbfs : SILENCE_DBFS,
-    peakDbfs: Number.isFinite(point.peakDbfs) ? point.peakDbfs : SILENCE_DBFS,
-    dominantHz: Number.isFinite(point.dominantHz) ? point.dominantHz : 0,
-    spectralCentroidHz: Number.isFinite(point.spectralCentroidHz)
-      ? point.spectralCentroidHz
-      : undefined,
-    noiseFloorDbfs: Number.isFinite(point.noiseFloorDbfs) ? point.noiseFloorDbfs : undefined,
+    timeOffsetSec: Math.round(point.timeOffsetSec * 100) / 100,
+    rmsDbfs: clamp(
+      Number.isFinite(point.rmsDbfs) ? point.rmsDbfs : SILENCE_DBFS,
+      SILENCE_DBFS,
+      0
+    ),
+    peakDbfs: clamp(
+      Number.isFinite(point.peakDbfs) ? point.peakDbfs : SILENCE_DBFS,
+      SILENCE_DBFS,
+      0
+    ),
+    dominantHz: Math.max(0, Number.isFinite(point.dominantHz) ? point.dominantHz : 0),
+    spectralCentroidHz:
+      typeof point.spectralCentroidHz === 'number' &&
+      Number.isFinite(point.spectralCentroidHz)
+        ? Math.max(0, point.spectralCentroidHz)
+        : undefined,
+    noiseFloorDbfs:
+      typeof point.noiseFloorDbfs === 'number' && Number.isFinite(point.noiseFloorDbfs)
+        ? clamp(point.noiseFloorDbfs, SILENCE_DBFS, 0)
+        : undefined,
   }
 }
 
@@ -213,18 +270,32 @@ function normalizeEvent(event: SoundEvent, createdAt: number): SoundEvent | null
     typeof event.timeOffsetSec === 'number' && Number.isFinite(event.timeOffsetSec)
       ? Math.max(0, event.timeOffsetSec)
       : undefined
+  const type = EVENT_TYPES.includes(event.type) ? event.type : 'manual'
   return {
     ...event,
-    id: typeof event.id === 'string' && event.id ? event.id : `legacy-${timestamp}`,
+    id: cleanDisplayText(event.id, `legacy-${timestamp}`, 200),
     timestamp,
-    timestampFormatted:
-      typeof event.timestampFormatted === 'string'
-        ? event.timestampFormatted
-        : new Date(timestamp).toTimeString().split(' ')[0],
-    label: typeof event.label === 'string' ? event.label : 'Recorded event',
-    peakDbfs: Number.isFinite(event.peakDbfs) ? event.peakDbfs : SILENCE_DBFS,
-    durationMs: Number.isFinite(event.durationMs) ? Math.max(0, event.durationMs) : 0,
+    timestampFormatted: cleanDisplayText(
+      event.timestampFormatted,
+      new Date(timestamp).toTimeString().split(' ')[0],
+      32
+    ),
+    type,
+    label: cleanDisplayText(event.label, 'Recorded event', 200),
+    peakDbfs: clamp(
+      Number.isFinite(event.peakDbfs) ? event.peakDbfs : SILENCE_DBFS,
+      SILENCE_DBFS,
+      0
+    ),
+    durationMs:
+      Number.isFinite(event.durationMs) && event.durationMs >= 0
+        ? Math.round(event.durationMs)
+        : 0,
     confidence: Number.isFinite(event.confidence) ? clamp(event.confidence, 0, 100) : 50,
+    dominantHz:
+      Number.isFinite(event.dominantHz) && Number(event.dominantHz) > 0
+        ? Number(event.dominantHz)
+        : undefined,
     timeOffsetSec,
   }
 }
@@ -233,16 +304,19 @@ function normalizeEvent(event: SoundEvent, createdAt: number): SoundEvent | null
 export function normalizeSavedSession(raw: SavedSession): SavedSession {
   if (!raw || typeof raw !== 'object') raw = {} as SavedSession
   const createdAt = Number.isFinite(raw.createdAt) ? raw.createdAt : 0
-  const timeline = Array.isArray(raw.timeline)
+  const normalizedTimeline = Array.isArray(raw.timeline)
     ? raw.timeline
         .map((point) => normalizeTimelinePoint(point))
         .filter((point): point is SessionTimelinePoint => point !== null)
         .sort((a, b) => a.timeOffsetSec - b.timeOffsetSec)
     : []
+  const timelineResult = downsampleTimeline(normalizedTimeline, MAX_SESSION_TIMELINE_POINTS)
+  const timeline = timelineResult.points
   const events = Array.isArray(raw.events)
     ? raw.events
         .map((event) => normalizeEvent(event, createdAt))
         .filter((event): event is SoundEvent => event !== null)
+        .slice(0, MAX_SESSION_EVENTS)
     : []
   const endedAt = Number.isFinite(raw.endedAt) ? raw.endedAt : undefined
   const timelineEnd = timeline.length > 0 ? timeline[timeline.length - 1].timeOffsetSec : 0
@@ -251,30 +325,89 @@ export function normalizeSavedSession(raw: SavedSession): SavedSession {
     : timelineEnd
   const durationSeconds =
     Number.isFinite(raw.durationSeconds) && raw.durationSeconds >= 0
-      ? raw.durationSeconds
+      ? Math.round(Number(raw.durationSeconds) * 10) / 10
       : derivedDuration
+  const capturedDurationSeconds = clamp(
+    Number.isFinite(raw.capturedDurationSeconds)
+      ? Number(raw.capturedDurationSeconds)
+      : durationSeconds,
+    0,
+    Math.max(durationSeconds, timelineEnd, 0)
+  )
+  const pausedDurationSeconds = clamp(
+    Number.isFinite(raw.pausedDurationSeconds)
+      ? Number(raw.pausedDurationSeconds)
+      : Math.max(0, durationSeconds - capturedDurationSeconds),
+    0,
+    durationSeconds
+  )
+  const timelineCoverageSeconds = clamp(
+    Number.isFinite(raw.timelineCoverageSeconds)
+      ? Number(raw.timelineCoverageSeconds)
+      : timelineEnd,
+    0,
+    Math.max(durationSeconds, timelineEnd, 0)
+  )
   const audioBlob =
     raw.audioBlob instanceof Blob && raw.audioBlob.size > 0 ? raw.audioBlob : undefined
+  const eventsDropped =
+    Number.isFinite(raw.eventsDropped) && Number(raw.eventsDropped) > 0
+      ? Math.floor(Number(raw.eventsDropped))
+      : 0
 
   return {
-    id: typeof raw.id === 'string' && raw.id ? raw.id : `legacy-session-${createdAt}`,
-    name: typeof raw.name === 'string' && raw.name.trim() ? raw.name : 'Untitled session',
+    id: cleanDisplayText(raw.id, `legacy-session-${createdAt}`, 200),
+    name: cleanDisplayText(raw.name, 'Untitled session', 100),
     createdAt,
     endedAt,
     durationSeconds,
-    deviceLabel:
-      typeof raw.deviceLabel === 'string' && raw.deviceLabel
-        ? raw.deviceLabel
-        : 'Unknown input device',
+    deviceLabel: cleanDisplayText(raw.deviceLabel, 'Unknown input device', 120),
     sampleRate: Number.isFinite(raw.sampleRate) && raw.sampleRate > 0 ? raw.sampleRate : 48000,
     fftSize: Number.isFinite(raw.fftSize) && raw.fftSize > 0 ? raw.fftSize : 2048,
+    referenceLevelDb: Math.round(
+      clamp(
+        Number.isFinite(raw.referenceLevelDb) ? Number(raw.referenceLevelDb) : 0,
+        -20,
+        20
+      )
+    ),
+    capturedDurationSeconds,
+    pausedDurationSeconds,
+    timelineCoverageSeconds,
+    timelineDownsampled: Boolean(raw.timelineDownsampled || timelineResult.downsampled),
+    eventsDropped,
+    recoveredIncomplete: Boolean(raw.recoveredIncomplete),
     metricsSummary: normalizeSessionSummary(raw.metricsSummary, timeline.length),
     timeline,
     events,
     hasAudioRecording: Boolean(audioBlob),
-    audioMimeType: typeof raw.audioMimeType === 'string' ? raw.audioMimeType : undefined,
+    audioMimeType:
+      typeof raw.audioMimeType === 'string'
+        ? cleanDisplayText(raw.audioMimeType, 'audio/webm', 80)
+        : undefined,
     audioBlob,
   }
+}
+
+/**
+ * Reduces a timeline while preserving its first and last points. Summary
+ * metrics are accumulated separately and remain based on every analysis frame.
+ */
+export function downsampleTimeline(
+  points: readonly SessionTimelinePoint[],
+  maxPoints = MAX_SESSION_TIMELINE_POINTS
+): { points: SessionTimelinePoint[]; downsampled: boolean } {
+  const maximum = Math.max(2, Math.floor(maxPoints))
+  if (points.length <= maximum) return { points: [...points], downsampled: false }
+
+  const stride = Math.ceil(points.length / maximum)
+  const reduced: SessionTimelinePoint[] = []
+  for (let index = 0; index < points.length; index += stride) {
+    reduced.push(points[index])
+  }
+  const last = points[points.length - 1]
+  if (reduced[reduced.length - 1] !== last) reduced.push(last)
+  return { points: reduced, downsampled: true }
 }
 
 export function makeSessionId(): string {

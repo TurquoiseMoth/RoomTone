@@ -37,6 +37,12 @@ export default function SoundMeter({
     }
 
     const dpr = window.devicePixelRatio || 1
+    const rect = canvas.getBoundingClientRect()
+    const targetWidth = Math.max(1, Math.floor((rect.width || 180) * dpr))
+    const targetHeight = Math.max(1, Math.floor((rect.height || 38) * dpr))
+    if (canvas.width !== targetWidth) canvas.width = targetWidth
+    if (canvas.height !== targetHeight) canvas.height = targetHeight
+
     const width = canvas.width
     const height = canvas.height
     const history = levelHistoryRef.current
@@ -207,8 +213,6 @@ export default function SoundMeter({
             <div className="sparkline-header">30s LEVEL HISTORY (RMS dBFS)</div>
             <canvas
               ref={sparklineCanvasRef}
-              width={180}
-              height={42}
               className="sparkline-canvas"
               role="img"
               aria-label={`${isListening ? metrics.rmsDbfs.toFixed(1) : 'inactive'} dBFS RMS level history`}
